@@ -1,0 +1,4 @@
+*.keystore
+build/
+M8AX-NerdMiner-Android/
+*.apk
