@@ -689,6 +689,15 @@ public class MainActivity extends Activity {
                 "8080 Por Defecto. 0 = Sin Servidor Web. Se Abre En "
                 + "http://IP-Del-Movil:Puerto.",
                 "" + ent(p, "webPort", 8080), true);
+        EditText webUser = campo(box, "Usuario Web (Opcional)",
+                "Usuario Para Entrar En La Web Del Movil. "
+                + "Vacio = Sin Clave, Solo Red Local.",
+                txt(p, "webUser", ""), false);
+        EditText webPass = campo(box, "Clave Web (Opcional)",
+                "Clave Para Entrar En La Web Del Movil. "
+                + "Si Pones Usuario Y Clave, La Web Los Pide. "
+                + "Vacios = No Pide Nada.",
+                txt(p, "webPass", ""), false);
         EditText tgToken = campo(box, "Telegram Token (Opcional)",
                 "Token De Tu Bot De @BotFather. Vacio = Sin Telegram.",
                 txt(p, "tgToken", ""), false);
@@ -743,6 +752,8 @@ public class MainActivity extends Activity {
                         .putInt("tempParar", num(tempParar, 50) == 0 ? 0
                                 : Math.max(46, Math.min(90, num(tempParar, 50))))
                         .putInt("webPort", num(webPort, 8080))
+                        .putString("webUser", webUser.getText().toString().trim())
+                        .putString("webPass", webPass.getText().toString().trim())
                         .putString("tgToken", tgToken.getText().toString().trim())
                         .putString("tgChat", tgChat.getText().toString().trim())
                         .putInt("tgMinutes", Math.max(5, Math.min(1440, num(tgMin, 120))))

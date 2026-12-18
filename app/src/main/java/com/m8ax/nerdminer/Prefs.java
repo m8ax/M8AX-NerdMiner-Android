@@ -257,6 +257,10 @@ public class Prefs {
                         case "web_port":
                         case "webport":
                             e.putInt("webPort", entero(v, 8080)); break;
+                        case "usuario_web":
+                            e.putString("webUser", v); break;
+                        case "clave_web":
+                            e.putString("webPass", v); break;
                         case "parar_temperatura_bateria": {
                             int tp = entero(v, 50);
                             e.putInt("tempParar", tp == 0 ? 0
@@ -332,8 +336,9 @@ public class Prefs {
             + "\n[web]\n"
             + "puerto_web = " + ent(p, "webPort", 8080)
             + "   ; 8080 Por Defecto, 0 = Sin Servidor Web\n"
-            + "usuario_web =   ; Opcional, Vacio = Sin Clave, Solo Red Local\n"
-            + "clave_web =\n";
+            + "usuario_web = " + txt(p, "webUser", "")
+            + "   ; Opcional, Vacio = Sin Clave, Solo Red Local\n"
+            + "clave_web = " + txt(p, "webPass", "") + "\n";
         try {
             try (FileWriter w = new FileWriter(destino)) {
                 w.write(s);
