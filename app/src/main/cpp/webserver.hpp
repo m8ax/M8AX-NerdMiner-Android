@@ -14,6 +14,11 @@
 #include "netdata.hpp"
 #include "sdcard.hpp"
 #include <atomic>
+#include <condition_variable>
+#include <cstdint>
+#include <map>
+#include <memory>
+#include <mutex>
 #include <thread>
 
 namespace m8ax
@@ -32,24 +37,45 @@ namespace m8ax
     public:
         WebServer(const Config &cfg, MinerStats &stats, MarketData &data,
                   AppState &state, SdCard &sd, int threads)
-            : cfg_(cfg), stats_(stats), data_(data), state_(state), sd_(sd),
-              threads_(threads) {}
-        ~WebServer() { stop(); }
+            : estado_(std::make_shared<Estado>(cfg, stats, data, state, sd,
+                                               threads)) {}
+        ~WebServer() { try { stop(); } catch (...) {} }
         void start();
         void stop();
 
     private:
-        void loop();
-        void handle(intptr_t sock);
-        Config cfg_;
-        MinerStats &stats_;
-        MarketData &data_;
-        AppState &state_;
-        SdCard &sd_;
-        int threads_;
-        std::atomic<bool> running_{false};
-        std::atomic<int> conexiones_{0}; // Tope De Hilos Web A La Vez
-        std::atomic<intptr_t> listenSock_{-1};
+        // Mi estado va compartido: un hilo web nunca toca un this ya
+        // muerto, y stop() espera a los clientes registrados.
+        struct Estado
+        {
+            Estado(const Config &c, MinerStats &s, MarketData &d,
+                   AppState &st, SdCard &sdCard, int t)
+                : cfg(c), stats(s), data(d), state(st), sd(sdCard), threads(t)
+            {
+            }
+            Config cfg;
+            MinerStats &stats;
+            MarketData &data;
+            AppState &state;
+            SdCard &sd;
+            int threads;
+            std::atomic<bool> running{false};
+            std::atomic<uint64_t> generacion{0};
+            std::atomic<uint64_t> hiloGeneracion{0}; // 0 = mi hilo murio
+            std::atomic<intptr_t> listenSock{-1};
+            std::mutex listenMu; // shutdown y cierre, nunca a la vez
+            std::mutex esperaMu;
+            std::condition_variable esperaCv;
+            std::mutex clientesMu;
+            std::condition_variable clientesCv;
+            std::map<intptr_t, std::thread::id> clientes;
+            std::atomic<int64_t> memoriaReservada{0};
+            std::mutex configMu; // /t y /horario no se pisan el ini
+        };
+        static void loop(std::shared_ptr<Estado> e, uint64_t generacion);
+        static void handle(std::shared_ptr<Estado> e, intptr_t sock);
+        std::shared_ptr<Estado> estado_;
+        std::mutex cicloMu_; // start/stop, de uno en uno
         std::thread thread_;
     };
 

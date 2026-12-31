@@ -276,8 +276,8 @@ namespace m8ax
                   sd.writeFile("Uploads/prueba.txt", "hola") &&
                       sd.readFile("Uploads/prueba.txt", leido) &&
                       leido == "hola" && sd.removePath("Uploads/prueba.txt"));
-            check("Espacio libre dice SSD",
-                  sd.espacioTexto().find("Espacio Libre En El SSD") == 0);
+            check("Espacio libre dice SdCard",
+                  sd.espacioTexto().find("Espacio Libre En La SdCard") == 0);
             std::filesystem::remove_all(tmp);
         }
 
@@ -350,17 +350,17 @@ namespace m8ax
             // Fiesta De Bloque Solo Si Valids Sube Con El Programa Abierto.
             {
                 LedController led;
-                LedOutput o0 = led.tick(reloj(0, 12, 2, 6, 15), 2000000, 5, 0, false, false);
+                LedOutput o0 = led.tick(reloj(0, 12, 2, 6, 15), 2000000, 0, 0, false, false);
                 bool sinFiesta = !led.fiestaActiva(0) && o0.beepMs == 0;
-                LedOutput o1 = led.tick(reloj(100, 12, 2, 6, 15), 2000000, 6, 0, false, false);
-                LedOutput o1b = led.tick(reloj(180, 12, 2, 6, 15), 2000000, 6, 0, false, false);
-                LedOutput o1c = led.tick(reloj(280, 12, 2, 6, 15), 2000000, 6, 0, false, false);
-                led.tick(reloj(360, 12, 2, 6, 15), 2000000, 6, 0, false, false);
-                led.tick(reloj(460, 12, 2, 6, 15), 2000000, 6, 0, false, false);
-                led.tick(reloj(540, 12, 2, 6, 15), 2000000, 6, 0, false, false);
-                LedOutput o2 = led.tick(reloj(30100, 12, 2, 6, 15), 2000000, 6, 0, false, false);
-                LedOutput o3 = led.tick(reloj(30200, 12, 2, 6, 15), 2000000, 6, 0, false, true);
-                LedOutput o4 = led.tick(reloj(60100, 12, 2, 6, 15), 2000000, 6, 0, false, false);
+                LedOutput o1 = led.tick(reloj(100, 12, 2, 6, 15), 2000000, 1, 0, false, false);
+                LedOutput o1b = led.tick(reloj(180, 12, 2, 6, 15), 2000000, 1, 0, false, false);
+                LedOutput o1c = led.tick(reloj(280, 12, 2, 6, 15), 2000000, 1, 0, false, false);
+                led.tick(reloj(360, 12, 2, 6, 15), 2000000, 1, 0, false, false);
+                led.tick(reloj(460, 12, 2, 6, 15), 2000000, 1, 0, false, false);
+                led.tick(reloj(540, 12, 2, 6, 15), 2000000, 1, 0, false, false);
+                LedOutput o2 = led.tick(reloj(30100, 12, 2, 6, 15), 2000000, 1, 0, false, false);
+                LedOutput o3 = led.tick(reloj(30200, 12, 2, 6, 15), 2000000, 1, 0, false, true);
+                LedOutput o4 = led.tick(reloj(60100, 12, 2, 6, 15), 2000000, 1, 0, false, false);
                 bool fiesta = led.fiestaActiva(100) &&
                               led.fiestaActiva(100 + LED_FIESTA_BLOQUE_MS - 1) &&
                               !led.fiestaActiva(100 + LED_FIESTA_BLOQUE_MS + 1);

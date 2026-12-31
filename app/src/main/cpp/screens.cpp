@@ -126,31 +126,45 @@ namespace m8ax
         dur[9] = visual(0);
     }
     static int g_sim = 0;
-    static double g_simDesde = -1.0;
+    static double g_simUltimaVez = -1.0;
+    static double g_simFrac = 0.0;
     static bool g_simAcabada = false;
     void reiniciaSimulaciones(double timeSec)
     {
         g_sim = 0;
-        g_simDesde = timeSec;
+        g_simUltimaVez = timeSec;
+        g_simFrac = 0.0;
         g_simAcabada = false;
     }
     bool simulacionesAcabadas(double timeSec, double hashrateHs)
     {
-        if (g_simDesde < 0 || timeSec < g_simDesde)
+        if (g_simUltimaVez < 0 || timeSec < g_simUltimaVez)
             reiniciaSimulaciones(timeSec);
         if (g_simAcabada)
             return true;
         double dur[10];
         duracionesSim(hashrateHs / 1000.0, dur);
-        while (timeSec - g_simDesde >= dur[g_sim])
+        // Sumo El Tiempo A La Velocidad De Mi Hashrate De Ahora:
+        // Si Baja, Sube Mas Despacio, Pero Nunca Para Atras.
+        double queda = timeSec - g_simUltimaVez;
+        g_simUltimaVez = timeSec;
+        while (queda > 0.0)
         {
-            g_simDesde += dur[g_sim];
+            double falta = (1.0 - g_simFrac) * dur[g_sim];
+            if (queda < falta)
+            {
+                g_simFrac += queda / dur[g_sim];
+                break;
+            }
+            queda -= falta;
             if (g_sim == 9)
             {
+                g_simFrac = 1.0;
                 g_simAcabada = true;
                 break;
             }
             g_sim++;
+            g_simFrac = 0.0;
         }
         return g_simAcabada;
     }
@@ -192,11 +206,7 @@ namespace m8ax
             reiniciaSimulaciones(c.timeSec);
         simulacionesAcabadas(c.timeSec, c.stats.hashrate.load());
         int sim = g_sim;
-        double dur[10];
-        duracionesSim(kh, dur);
-        double frac = g_simAcabada
-                          ? 1.0
-                          : std::clamp((c.timeSec - g_simDesde) / dur[sim], 0.0, 1.0);
+        double frac = std::clamp(g_simFrac, 0.0, 1.0);
         double t = c.timeSec;
 
         c.gfx.clear(col(4, 6, 20));
@@ -265,12 +275,12 @@ namespace m8ax
         }
         case 2: // Circunferencia Luna
         {
-            c.gfx.circle(160, 122, 34, col(222, 230, 240), true);
-            c.gfx.circle(148, 112, 6, palette::GRAY, true);
-            c.gfx.circle(172, 134, 4, palette::GRAY, true);
+            c.gfx.circle(160, 136, 22, col(222, 230, 240), true);
+            c.gfx.circle(151, 129, 5, palette::GRAY, true);
+            c.gfx.circle(168, 144, 3, palette::GRAY, true);
             double ang = -1.5708 + frac * 6.28318;
-            int x = 160 + int(std::cos(ang) * 44), y = 122 + int(std::sin(ang) * 44);
-            c.gfx.circle(160, 122, 44, palette::GRAY, false);
+            int x = 160 + int(std::cos(ang) * 28), y = 136 + int(std::sin(ang) * 28);
+            c.gfx.circle(160, 136, 28, palette::GRAY, false);
             c.gfx.circle(x, y, 4, palette::RED, true);
             linea(66, "Recorreríamos La Circunferencia De La Luna En", 11, palette::WHITE);
             linea(82, tiempoSim(sims[sim].durReal), 15, palette::CYAN);
@@ -282,11 +292,11 @@ namespace m8ax
         }
         case 4: // Diametro Sol
         {
-            c.gfx.circle(160, 124, 42, palette::YELLOW, true);
-            c.gfx.circle(160, 124, 42, palette::ORANGE, false);
-            int x = 118 + int(frac * 84);
-            c.gfx.line(118, 124, x, 124, palette::RED);
-            c.gfx.circle(x, 124, 4, palette::RED, true);
+            c.gfx.circle(160, 137, 32, palette::YELLOW, true);
+            c.gfx.circle(160, 137, 32, palette::ORANGE, false);
+            int x = 128 + int(frac * 64);
+            c.gfx.line(128, 137, x, 137, palette::RED);
+            c.gfx.circle(x, 137, 4, palette::RED, true);
             linea(66, "Recorreríamos El Diámetro Del Sol En", 12, palette::WHITE);
             linea(82, tiempoSim(sims[sim].durReal), 15, palette::CYAN);
             linea(174, "Diámetro Sol - 1390900 Km   " +

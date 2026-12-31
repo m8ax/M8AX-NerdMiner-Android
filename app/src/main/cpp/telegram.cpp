@@ -403,10 +403,16 @@ namespace m8ax
         }
         s += d.sdSpaceText + "\n";
         s += "Plantillas De Bloque - " + std::to_string(d.templates) + "\n";
-        // completedShares: Shares De 32 Bits, No Cada Share De Pool.
-        s += "Shares Enviados A La Pool - " + std::to_string(d.sharesSent) + "\n";
-        s += "Shares Rechazados ( NO SON ERRORES ) - " +
-             std::to_string(d.sharesRejected) + "\n";
+        // Como Mi Firmware: 32 Bit / Enviados, Y Rechazados Con Su %
+        s += "Shares 32 Bit/Enviados A La Pool - " +
+             std::to_string(d.shares32bit) + "/" +
+             std::to_string(d.sharesSent) + "\n";
+        snprintf(b, sizeof b, "%.2f",
+                 d.sharesSent ? 100.0 * double(d.sharesRejected) /
+                                    double(d.sharesSent)
+                              : 0.0);
+        s += "Shares Rechazados - " + std::to_string(d.sharesRejected) +
+             " - " + b + "%\n";
         s += "Mejor Dificultad Alcanzada - " + d.bestDiffText + "\n";
         snprintf(b, sizeof b, "Cómputo Total - %.0f KH - ( %.3f MH )\n",
                  d.totalKHashes, d.totalKHashes / 1000.0);

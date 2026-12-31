@@ -132,11 +132,22 @@ namespace m8ax
             std::vector<std::array<uint8_t, 32>> merkle;
             uint32_t version = 0, nbits = 0, ntime = 0;
             double difficulty = 1.0;
+            // La Dificultad De Pool De Este Job. Si La Pool Manda Un
+            // set_difficulty, Se La Cambio Al Job En Curso Al Momento.
+            double poolDifficulty = 0.00015;
             uint64_t seq = 0;
+            uint64_t session = 0; // Conexion Que Me Dio Este Job
+            int64_t receivedMs = 0; // Cuando Llego, Para Rodar El ntime
             bool valid = false;
         };
 
         void netLoop();
+        void netLoopInner();
+        void workerLoopInner(int index);
+        void statsLoopInner();
+        // Conexion Nueva O Muerta: Fuera Job, Pendientes Y Duplicados
+        // De La Sesion Anterior, Que Sus Id Se Repiten En La Nueva.
+        void resetSessionState();
         // Pruebo Un mining.subscribe Con Ese Nombre, Con El Socket Ya
         // Abierto. Lo Que Mande La Pool Antes De Contestar No Se Pierde,
         // Se Procesa Igual. Y Si La Pool Rechaza, Cierra O No Contesta,
@@ -153,6 +164,13 @@ namespace m8ax
         // Sin Avisar Y Luego Te Rechazan Todo Por Dificultad Baja ) Y Lo
         // Que He Aprendido De Rechazos De Antes.
         double effectiveSubmitDifficulty() const;
+        // Lo Mismo Pero Para Un Job Concreto, Con Su Dificultad De
+        // Pool, Que Es La Que Miro Al Mandar Su Share.
+        double effectiveSubmitDifficultyFor(const Job &job) const;
+        // Mi Suelo Aprendido Con Tope: Si Con El Me Tocara Un Share
+        // Cada Mas De 10 Minutos, Lo Recorto Y Pruebo Antes. Si La
+        // Pool Sigue Sin Querer, Rechaza Uno Y Vuelvo A Aprender.
+        double cappedSubmitFloor(double base) const;
         std::string maskedWallet() const;
         bool readLineTimeout(std::string &buffer, std::string &line, int timeoutMs);
         // Mis Hilos Mineros Miran Esto Antes De Mandar Un Share. Si El
@@ -166,7 +184,7 @@ namespace m8ax
         bool subscribeRejected_ = false;
         std::string subscribeError_;
         std::string currentUa_;
-        bool socketDead_ = false;
+        std::atomic<bool> socketDead_{false}; // Lo Marca Tambien Quien Envia
         void workerLoop(int index);
         void statsLoop();
         bool connectSocket();
@@ -174,7 +192,8 @@ namespace m8ax
         bool sendLine(const std::string &line);
         void handleLine(const std::string &line);
         void submitShare(const Job &job, uint32_t extranonce2, uint32_t ntime, uint32_t nonce,
-                         double shareDiff, bool is32bit);
+                         double shareDiff, bool is32bit, bool isBlock,
+                         uint64_t extranonceGen);
 
         Config cfg_;
         MinerStats stats_;
@@ -192,24 +211,55 @@ namespace m8ax
 
         std::mutex jobMutex_;
         Job job_;
-        Job prevJob_; // El Anterior Si El Notify Viene Con clean_jobs=false
+        // Los Anteriores Si El Notify Viene Con clean_jobs=false: La
+        // Pool Los Sigue Aceptando, Guardo Los Ultimos 8 Y Ya.
+        std::vector<Job> prevJobs_;
         std::atomic<uint64_t> jobSeq_{0};
         std::mutex extranonceMutex_; // Extranonce1Hex_: La Red Escribe, Los Mineros Leen
         std::string extranonce1Hex_;
+        // Sube Cada Vez Que Cambia El Extranonce1 O Su Tamano. Un Share
+        // Minado Con El Extranonce Viejo Ya No Vale Y No Se Manda.
+        uint64_t extranonceGen_ = 0; // Con extranonceMutex_
         std::atomic<int> extranonce2Size_{4};
         std::atomic<uint32_t> extranonce2Counter_{0};
         std::atomic<double> submitDiffFloor_{0}; // Suelo Aprendido Si La Pool Rechaza Por Dificultad Baja
         std::mutex sentSharesMutex_;
         std::unordered_set<std::string> sentShares_; // Job+Extranonce2+Nonce Ya Enviados, Sin Duplicados
         std::atomic<int> nextId_{4};                 // 1 Subscribe, 2 Authorize, 3 Suggest, Como El Firmware
+        struct PendingShare
+        {
+            int id;
+            bool is32bit;
+            double shareDiff; // Para Aprender Del Si Y Del No De La Pool
+            uint64_t session;
+        };
         std::mutex pendingMutex_;
-        std::vector<std::pair<int, bool>> pendingShareIds_;
+        std::vector<PendingShare> pendingShareIds_;
+        // Sesion Actual Y Para Que Sesion Me Autorizo La Pool. Sin
+        // Autorizar No Mando Shares, Y Los De Otra Sesion Tampoco.
+        std::atomic<uint64_t> sessionGen_{0};
+        std::atomic<uint64_t> authorizedSession_{0};
+        // Serializa Mandar Un Share Con Cambiar De Sesion: O Sale En
+        // La Sesion Suya O No Sale, Nunca En La Siguiente.
+        std::mutex submitMutex_;
+        std::atomic<bool> authorizeRejectedFinal_{false};
+        std::atomic<int64_t> authorizeDeadlineMs_{0};
+        std::atomic<int64_t> lastRxMs_{0};     // Ultimo Dato De La Pool
+        std::atomic<int64_t> lastNotifyMs_{0}; // Ultimo Job De La Pool
+        // Solo Los Toca El Hilo De Red ( handleLine/netLoop ).
+        int64_t lastLowDiffRejectMs_ = 0;
+        int64_t lastFloorDecayMs_ = 0;
         std::mutex sinkMutex_;
         std::function<void(const std::string &)> consoleSink_;
         // True Si La Pool Rechazo wallet.worker Y Se Reautorizo Solo Con La Wallet
         std::atomic<bool> workerFallback_{false};
         int authorizeId_ = 2;
         double suggestedDiff_ = 0.00015;
+        // Si la pool contesta a mi suggest con su set_difficulty,
+        // manda la suya: filtrar a la mia me dejaba shares sin
+        // enviar y la pagina marcaba la mitad de lo que mino.
+        std::atomic<bool> poolMandaDificultad_{false};
+        std::atomic<bool> suggestPendiente_{false};
     };
 
     // Byte Del Extranonce2 Sin Desplazar 32 O Mas: Si La Pool Pide Mas

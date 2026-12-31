@@ -370,6 +370,26 @@ static void avanzaAuto(double t)
     g_pantallaAnterior = g_screen;
 }
 
+// LEDs y pitidos con g_mu cogido, igual dibujando que en segundo
+// plano: si mino un bloque minimizado, la fiesta y el pi pi pi no
+// esperan a que vuelvas a abrir la app. Los toca Java, que aqui
+// no hay altavoz.
+static void tickLeds(double t, bool touched)
+{
+    LedClock lc;
+    lc.nowMs = int64_t(t * 1000);
+    lc.epochSec = nowEpoch();
+    std::time_t tt = (std::time_t)lc.epochSec;
+    std::tm tm{}; localtime_r(&tt, &tm);
+    lc.hour = tm.tm_hour; lc.minute = tm.tm_min; lc.second = tm.tm_sec;
+    lc.wday = tm.tm_wday; lc.month = tm.tm_mon + 1; lc.mday = tm.tm_mday;
+    g_ledOut = g_leds.tick(lc, g_miner->stats().hashrate.load(),
+                           g_miner->stats().valids.load(), g_screen,
+                           g_state.ledsOff.load(), touched);
+    if (g_ledOut.beepMs > 0 && g_cfg.sound)
+        g_pitidoPendiente = (g_ledOut.beepFreq << 16) | g_ledOut.beepMs;
+}
+
 extern "C" JNIEXPORT jint JNICALL JNI_OnLoad(JavaVM *vm, void *)
 {
     g_vm = vm;
@@ -429,6 +449,9 @@ Java_com_m8ax_nerdminer_Native_start(JNIEnv *env, jclass clazz, jstring dir)
         g_lastAutoT = -1;
         g_pantallaAnterior = -1;
         g_autoTimer = 0;
+        g_leds.reiniciaBloque();
+        g_ledOut = LedOutput{};
+        g_pitidoPendiente = 0;
         g_sd = std::move(sd);
         g_miner = std::move(miner);
         g_net = std::move(net);
@@ -452,6 +475,7 @@ Java_com_m8ax_nerdminer_Native_stop(JNIEnv *, jclass)
         std::lock_guard<std::mutex> lk(g_mu);
         if (!g_running) return;
         g_running = false;
+        g_pitidoPendiente = 0;
         miner = std::move(g_miner);
         web = std::move(g_web);
         net = std::move(g_net);
@@ -467,10 +491,16 @@ Java_com_m8ax_nerdminer_Native_stop(JNIEnv *, jclass)
         // De Segundos: Que Eso No Retrase El Rearranque Al Guardar
         // Config. El Viejo Se Apaga En Su Hilo Y Se Tira Solo; El
         // Nuevo Ya Mina Con La Config Nueva.
-        std::thread([net = std::move(net), sd = std::move(sd),
-                     miner = std::move(miner)]() mutable {
-            net->stop();
-        }).detach();
+        // No quiero que un fallo parando lo viejo se lleve la app
+        // por delante: ese hilo se traga lo que salga.
+        try
+        {
+            std::thread([net = std::move(net), sd = std::move(sd),
+                         miner = std::move(miner)]() mutable {
+                try { net->stop(); } catch (...) {}
+            }).detach();
+        }
+        catch (...) {}
     }
 }
 
@@ -557,10 +587,24 @@ extern "C" JNIEXPORT void JNICALL
 Java_com_m8ax_nerdminer_Native_tickAuto(JNIEnv *, jclass)
 {
     // El Servicio Lo Llama Cada 200 ms Aunque No Se Dibuje Nada.
-    if (!g_running.load() || !g_state.autoMode.load()) return;
+    // Aqui hago lo que no puede esperar al render: el horario, la
+    // fiesta de bloque con sus pitidos y el modo auto.
+    if (!g_running.load()) return;
     std::unique_lock<std::mutex> lk(g_mu, std::try_to_lock);
-    if (!lk.owns_lock()) return; // Dibujando: Ya Avanza El Render
-    avanzaAuto(timeSec());
+    if (!lk.owns_lock()) return; // Dibujando: Ya Lo Hace El Render
+    if (!g_running.load() || !g_miner) return;
+    double t = timeSec();
+    if (g_state.autoMode.load()) avanzaAuto(t);
+    tickLeds(t, false);
+    static int64_t ultimoHorarioMs = 0;
+    int64_t ahoraMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+                          std::chrono::steady_clock::now().time_since_epoch())
+                          .count();
+    if (g_pausaSucia.exchange(false) || ahoraMs - ultimoHorarioMs >= 2000)
+    {
+        ultimoHorarioMs = ahoraMs;
+        aplicaHorario();
+    }
 }
 extern "C" JNIEXPORT jboolean JNICALL
 Java_com_m8ax_nerdminer_Native_auto(JNIEnv *, jclass) { return g_state.autoMode ? JNI_TRUE : JNI_FALSE; }
@@ -871,6 +915,7 @@ Java_com_m8ax_nerdminer_Native_render(JNIEnv *env, jclass, jobject bmp,
     if (nxt != 0) nextScreen(nxt);
     if (g_touchPendiente.exchange(false))
     {
+        g_pitidoPendiente = 0; // Un toque y a callar, tambien el que ya esperaba
         g_input.clicked = true;
         g_input.clickX = g_touchX.load(); g_input.clickY = g_touchY.load();
         g_input.mouseX = g_touchX.load(); g_input.mouseY = g_touchY.load();
@@ -882,22 +927,9 @@ Java_com_m8ax_nerdminer_Native_render(JNIEnv *env, jclass, jobject bmp,
     lastT = t;
     avanzaAuto(t);
     static double lastHorario = 0;
-    if (t - lastHorario > 2.0) { lastHorario = t; aplicaHorario(); }
+    if (t - lastHorario > 2.0 || t < lastHorario) { lastHorario = t; aplicaHorario(); }
 
-    LedClock lc;
-    lc.nowMs = int64_t(t * 1000);
-    lc.epochSec = nowEpoch();
-    std::time_t tt = (std::time_t)lc.epochSec;
-    std::tm tm{}; localtime_r(&tt, &tm);
-    lc.hour = tm.tm_hour; lc.minute = tm.tm_min; lc.second = tm.tm_sec;
-    lc.wday = tm.tm_wday; lc.month = tm.tm_mon + 1; lc.mday = tm.tm_mday;
-    g_ledOut = g_leds.tick(lc, g_miner->stats().hashrate.load(),
-                           g_miner->stats().valids.load(), g_screen,
-                           g_state.ledsOff.load(), g_input.clicked);
-    // Pitidos Como En El PC: Hora, Media Y Bloque. Los Genera El
-    // Tick De LEDs Y Los Toca Java, Que Aqui No Hay Altavoz.
-    if (g_ledOut.beepMs > 0 && g_cfg.sound)
-        g_pitidoPendiente = (g_ledOut.beepFreq << 16) | g_ledOut.beepMs;
+    tickLeds(t, g_input.clicked);
 
     // Como En El PC: La Letra Se Encola Y Se Dibuja Despues De Componer,
     // A Resolucion De Panel. Directo Al 320x240 Salia Blanda Al Escalar.
@@ -909,7 +941,8 @@ Java_com_m8ax_nerdminer_Native_render(JNIEnv *env, jclass, jobject bmp,
 
     bool ingles = false;
     bool avisoVisible = false;
-    if (g_leds.avisoBloqueVisible(int64_t(t * 1000), ingles))
+    bool bloqueVisible = g_leds.avisoBloqueVisible(int64_t(t * 1000), ingles);
+    if (bloqueVisible)
     {
         avisoVisible = true;
         // Igual Que En El PC: Color Que Rota Cada Segundo Y Mi Canal.
@@ -931,9 +964,12 @@ Java_com_m8ax_nerdminer_Native_render(JNIEnv *env, jclass, jobject bmp,
     double factor = g_state.brightness.load() / 255.0;
     if (g_state.nightMode.load() == 1) factor *= 0.25;
     int64_t epochAhora = int64_t(std::time(nullptr));
-    bool blank = !g_state.screenOn.load() || g_state.nightMode.load() == 2 ||
-                 (epochAhora < g_state.blinkUntilEpoch.load() &&
-                  (epochAhora % 2) == 0);
+    // El aviso de bloque manda sobre el negro de la web, la noche
+    // apagada y el parpadeo: para eso esta, para que lo veas.
+    bool blank = !bloqueVisible &&
+                 (!g_state.screenOn.load() || g_state.nightMode.load() == 2 ||
+                  (epochAhora < g_state.blinkUntilEpoch.load() &&
+                   (epochAhora % 2) == 0));
     uint32_t *px = g_gfx.pixels();
     if (blank) std::memset(px, 0, size_t(FB_W) * FB_H * 4);
     else if (factor < 0.999)
@@ -978,7 +1014,7 @@ Java_com_m8ax_nerdminer_Native_render(JNIEnv *env, jclass, jobject bmp,
                 }
         }
     }
-    if (!blank && g_state.cartelModoAutoVisible())
+    if (!blank && !bloqueVisible && g_state.cartelModoAutoVisible())
     {
         g_gfx.fillRect(60, 97, 200, 46, col(8, 16, 48));
         g_gfx.rect(60, 97, 200, 46, palette::ORANGE);
@@ -990,17 +1026,17 @@ Java_com_m8ax_nerdminer_Native_render(JNIEnv *env, jclass, jobject bmp,
     // El Letrero Solo 3 Segundos: Ya Pone Reanudar En El Boton.
     static double paradoDesde = -1;
     if (!g_pausedUser.load()) paradoDesde = -1;
-    else if (paradoDesde < 0) paradoDesde = t;
+    else if (paradoDesde < 0 || paradoDesde > t) paradoDesde = t;
     // Pausado Por Calor: Aviso En Pantalla Hasta Que Java Lo
     // Reactiva Solo ( 30 Minutos Y Bateria Por Debajo De 45 ).
-    if (!blank && g_pausedCalor.load())
+    if (!blank && !bloqueVisible && g_pausedCalor.load())
     {
         g_gfx.fillRect(40, 92, 240, 56, col(48, 8, 8));
         g_gfx.rect(40, 92, 240, 56, palette::ORANGE);
         g_gfx.text(160, 100, "Pausado Por Calor", 22, palette::WHITE, 1);
         g_gfx.text(160, 128, "Se Reactiva Solo", 13, palette::YELLOW, 1);
     }
-    if (!blank && g_pausedUser.load() && t - paradoDesde < 3.0)
+    if (!blank && !bloqueVisible && g_pausedUser.load() && t - paradoDesde < 3.0)
     {
         g_gfx.fillRect(50, 92, 220, 56, col(48, 8, 8));
         g_gfx.rect(50, 92, 220, 56, palette::ORANGE);

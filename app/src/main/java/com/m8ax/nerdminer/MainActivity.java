@@ -714,7 +714,9 @@ public class MainActivity extends Activity {
         ayuda(box, "Cambia Solo De Pantalla Cada 60 Segundos.");
         CheckBox sonido = new CheckBox(this);
         sonido.setText("Pitidos Hora, Media Y Si Minas Un Bloque");
-        sonido.setChecked(bol(p, "sonido", true));
+        // De Siempre Sin Pitidos En Android, Como El config.ini
+        // Que Genera El Nativo: Si Los Quieres, Los Marcas Tu.
+        sonido.setChecked(bol(p, "sonido", false));
         box.addView(sonido);
         ayuda(box, "Pitidos A La Hora En Punto, A Y Media Y Si Minas "
                 + "Un Bloque.");
@@ -761,11 +763,11 @@ public class MainActivity extends Activity {
                         .putBoolean("autostart", autostart.isChecked())
                         .putBoolean("sonido", sonido.isChecked())
                         .putBoolean("configDesdeUi", true)
-                        .apply();
-                    boolean corriendo = false;
-                    try { corriendo = Native.ok() && Native.running(); }
-                    catch (Throwable ignored) {}
-                    MinerService.arranca(this, corriendo ? "REINICIAR" : null);
+                        .commit();
+                    // REINICIAR Aunque No Estuviera Corriendo: Es
+                    // Quien Escribe El config.ini Antes De Arrancar
+                    // El Nativo, Si No Leia El Fichero Viejo.
+                    MinerService.arranca(this, "REINICIAR");
                     Toast.makeText(this, "A Minar", Toast.LENGTH_SHORT).show();
                 })
                 .setNegativeButton("Cancelar", null)

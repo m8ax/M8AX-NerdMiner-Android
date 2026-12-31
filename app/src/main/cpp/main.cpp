@@ -1122,7 +1122,9 @@ static void dibujaAnimo(uint32_t n, uint16_t color565, double ta)
     g_gfx.text(160, y + 8, "... By M8AX ...", 16, blanco, 1);
 }
 
-static void dibujaAvisos(double timeSec)
+// 1 = aviso de bloque, 2 = navidad/animo, 0 = nada. Lo necesito
+// para que el negro y los carteles no tapen el bloque.
+static int dibujaAvisos(double timeSec)
 {
     bool ingles = false;
     if (g_leds.avisoBloqueVisible((int64_t)(timeSec * 1000.0), ingles))
@@ -1140,7 +1142,7 @@ static void dibujaAvisos(double timeSec)
         g_gfx.text(160, 115, l3, 24, c, 1);
         g_gfx.text(160, 160, "... By M8AX...", 16, col(255, 255, 255), 1);
         g_gfx.text(160, 185, "youtube.com/m8ax", 16, col(255, 255, 255), 1);
-        return;
+        return 1;
     }
     static bool arranqueHecho = false;
     static int claveHecha = -1;
@@ -1218,11 +1220,11 @@ static void dibujaAvisos(double timeSec)
         if (!navActiva && ta >= 0 && ta < 3.0)
         {
             dibujaAnimo(animoRnd, animoColor, ta);
-            return;
+            return 2;
         }
     }
     if (!navActiva)
-        return;
+        return 0;
     g_gfx.fillRect(0, 0, FB_W, FB_H, col(0, 0, 0));
     if (t < 5.0)
     {
@@ -1244,6 +1246,7 @@ static void dibujaAvisos(double timeSec)
         g_gfx.text(160, 85, mes == 12 ? "FELIZ NAVIDAD" : "HAPPY NEW YEAR",
                    24, c, 1);
     }
+    return 2;
 }
 
 static void render(HWND hwnd, double timeSec)
@@ -1270,7 +1273,8 @@ static void render(HWND hwnd, double timeSec)
     ScreenContext ctx{g_gfx, g_miner->stats(), g_net->data(), g_cfg, g_input,
                       timeSec, g_screen, g_auto, g_miner->threadCount(), &g_state};
     drawScreen(ctx);
-    dibujaAvisos(timeSec);
+    int aviso = dibujaAvisos(timeSec);
+    bool bloqueVisible = aviso == 1;
     double factor = 1.0;
     bool blank = false;
     {
@@ -1278,9 +1282,12 @@ static void render(HWND hwnd, double timeSec)
         if (g_state.nightMode.load() == 1)
             factor *= 0.25;
         int64_t epochAhora = nowEpoch();
-        blank = !g_state.screenOn.load() || g_state.nightMode.load() == 2 ||
-                (epochAhora < g_state.blinkUntilEpoch.load() &&
-                 (epochAhora % 2) == 0);
+        // El aviso de bloque manda sobre el negro de la web, la
+        // noche apagada y el parpadeo: para eso esta.
+        blank = !bloqueVisible &&
+                (!g_state.screenOn.load() || g_state.nightMode.load() == 2 ||
+                 (epochAhora < g_state.blinkUntilEpoch.load() &&
+                  (epochAhora % 2) == 0));
         uint32_t *px = g_gfx.pixels();
         if (blank)
         {
@@ -1315,7 +1322,7 @@ static void render(HWND hwnd, double timeSec)
         // Se Veia Apagado De Mas ): Tenue De Noche, Pero Que Se Vea El
         // Color, Como El LED De La CYD. Y Un Brillo Blanco En La Esquina
         // Cuando Esta Encendido.
-        if (!g_state.ledsOff.load())
+        if (!blank && aviso == 0 && !g_state.ledsOff.load())
         {
             const uint8_t br[3] = {g_ledOut.r, g_ledOut.g, g_ledOut.b};
             const Color base[3] = {col(255, 0, 0), col(0, 255, 0), col(0, 90, 255)};
@@ -1361,7 +1368,7 @@ static void render(HWND hwnd, double timeSec)
         // Cartelito En El Medio Al Pulsar A O Cambiar El Modo Auto Desde La Web: «Modo Auto On/Off»
         // 1,5 s, Que Si No Pulsas Y No Sabes Si Ha Entrado. Fondo Oscuro Con Borde Naranja Para
         // Que Se Lea Sobre Cualquier Pantalla, Y Encima De Todo Lo Demas.
-        if (!blank && g_state.cartelModoAutoVisible())
+        if (!blank && !bloqueVisible && g_state.cartelModoAutoVisible())
         {
             g_gfx.fillRect(60, 97, 200, 46, col(8, 16, 48));
             g_gfx.rect(60, 97, 200, 46, palette::ORANGE);
@@ -1903,9 +1910,13 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR cmdLine, int cmdShow)
             if (g_ledOut.beepMs > 0 && g_cfg.sound)
             {
                 int f = g_ledOut.beepFreq, ms = g_ledOut.beepMs;
-                std::thread([f, ms]()
-                            { Beep(f, ms); })
-                    .detach();
+                try
+                {
+                    std::thread([f, ms]()
+                                { Beep(f, ms); })
+                        .detach();
+                }
+                catch (...) {} // Un pitido no me tira el minero
             }
         }
 

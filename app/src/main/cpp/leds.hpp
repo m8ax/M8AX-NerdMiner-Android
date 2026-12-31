@@ -152,6 +152,18 @@ namespace m8ax
     public:
         explicit LedController(uint32_t seed = 0x4D384158u) : rng_(seed ? seed : 1) {}
 
+        // Al rearrancar dejo la celebracion a cero: ni se repite la
+        // fiesta anterior ni pierdo un bloque que salga antes del
+        // primer frame, que el contador nuevo tambien nace en 0.
+        void reiniciaBloque()
+        {
+            validsPrev_ = 0;
+            fiestaHastaMs_ = -1;
+            avisoActivo_ = false;
+            bloquePitidoPaso_ = -1;
+            bloquePitidoSigueMs_ = -1;
+        }
+
         // Touched = Clic En Este Tick: Apaga El Aviso De Bloque Y Su Pitido.
         LedOutput tick(const LedClock &c, double hashrateHs, uint64_t valids,
                        int screen, bool ledsOff, bool touched)
@@ -173,9 +185,12 @@ namespace m8ax
             const bool cumple = (c.month == 3 && c.mday == 10); // Mi Cumple, El Unico Que Hay
             const bool normal = ledPantallaNormal(screen);
 
-            // Solo Si El Contador Sube Con El Programa Abierto. Si Ya Venia
-            // De Antes No Hay Nada Que Celebrar.
-            if (validsPrev_ >= 0 && (int64_t)valids > validsPrev_)
+            // El contador nace en 0, asi que si en el primer tick ya
+            // va por encima ese bloque es de esta sesion y lo celebro.
+            // Si baja es que he reiniciado: fuera la fiesta anterior.
+            if ((int64_t)valids < validsPrev_)
+                reiniciaBloque();
+            if ((int64_t)valids > validsPrev_)
             {
                 fiestaHastaMs_ = c.nowMs + LED_FIESTA_BLOQUE_MS;
                 avisoActivo_ = true;
@@ -410,7 +425,7 @@ namespace m8ax
         uint64_t paso_ = ~0ULL; // El Primer Cambio Lo Deja En 0 ( Rojo / Encendido )
         uint8_t mascara_ = 0;
         uint8_t colorCumple_ = 7;
-        int64_t validsPrev_ = -1;
+        int64_t validsPrev_ = 0;
         int64_t fiestaHastaMs_ = -1;
         bool pulsoActivo_ = false;
         bool pulsoOn_ = false;

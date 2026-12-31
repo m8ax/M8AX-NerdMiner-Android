@@ -7,10 +7,15 @@ namespace m8ax
 }
 #include "telegram.hpp"
 #include <algorithm>
+#include <chrono>
 #include <cstdio>
 #include <cstring>
 #include <ctime>
 #include <cctype>
+#include <cerrno>
+#include <filesystem>
+#include <system_error>
+#include <utility>
 
 #ifdef _WIN32
 #ifndef WIN32_LEAN_AND_MEAN
@@ -18,15 +23,26 @@ namespace m8ax
 #endif
 #include <winsock2.h>
 #include <ws2tcpip.h>
+#include <windows.h>
+#include <io.h>
 using sock_t = SOCKET;
 static void closeSock(sock_t s) { closesocket(s); }
+static void apagaSock(sock_t s) { shutdown(s, SD_BOTH); }
+static int errorSocket() { return WSAGetLastError(); }
 #else
 #include <arpa/inet.h>
+#include <fcntl.h>
 #include <netinet/in.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <unistd.h>
 using sock_t = int;
 static void closeSock(sock_t s) { ::close(s); }
+static void apagaSock(sock_t s) { shutdown(s, SHUT_RDWR); }
+static int errorSocket() { return errno; }
+#endif
+#ifndef MSG_NOSIGNAL
+#define MSG_NOSIGNAL 0
 #endif
 
 namespace m8ax
@@ -272,6 +288,176 @@ namespace m8ax
             }
             return t;
         }
+
+        // Grabo los minutos sin pisar comentarios: solo cambio el numero
+        // de cada_minutos y dejo el resto de la linea tal cual, que en un
+        // comentario puede ir otra clave y no es cosa mia tocarla.
+        bool escribeAtomico(const std::string &path, const std::string &todo)
+        {
+            std::string tmp;
+            FILE *f = nullptr;
+            for (int i = 0; i < 20 && !f; i++)
+            {
+                tmp = path + ".tmp" + std::to_string(i) + "-" +
+                      std::to_string((unsigned long long)
+                                         std::chrono::steady_clock::now()
+                                             .time_since_epoch()
+                                             .count());
+#ifdef _WIN32
+                f = fopen(tmp.c_str(), "wbx");
+#else
+                int fd = ::open(tmp.c_str(), O_WRONLY | O_CREAT | O_EXCL, 0600);
+                if (fd >= 0)
+                    f = fdopen(fd, "wb");
+                if (fd >= 0 && !f)
+                    ::close(fd);
+#endif
+            }
+            if (!f)
+                return false;
+            bool ok = fwrite(todo.data(), 1, todo.size(), f) == todo.size() &&
+                      fflush(f) == 0;
+#ifdef _WIN32
+            if (ok)
+                _commit(_fileno(f));
+#else
+            if (ok)
+                fsync(fileno(f)); // En SdCard puede fallar, no me paro
+#endif
+            if (fclose(f) != 0)
+                ok = false;
+            if (ok)
+            {
+#ifdef _WIN32
+                ok = MoveFileExA(tmp.c_str(), path.c_str(),
+                                 MOVEFILE_REPLACE_EXISTING |
+                                     MOVEFILE_WRITE_THROUGH) != 0;
+#else
+                ok = std::rename(tmp.c_str(), path.c_str()) == 0;
+                if (ok)
+                {
+                    std::string dir = path.substr(0, path.find_last_of('/'));
+                    int dfd = ::open(dir.empty() ? "." : dir.c_str(),
+                                     O_RDONLY);
+                    if (dfd >= 0)
+                    {
+                        fsync(dfd);
+                        ::close(dfd);
+                    }
+                }
+#endif
+            }
+            if (!ok)
+                std::remove(tmp.c_str());
+            return ok;
+        }
+        bool guardaMinutosTelegram(const std::string &path, int v)
+        {
+            if (path.empty())
+                return false;
+            std::string ini;
+            FILE *f = fopen(path.c_str(), "rb");
+            if (!f && errno != ENOENT)
+                return false; // Existe pero no lo leo: no lo machaco
+            if (f)
+            {
+                char b[8192];
+                size_t n;
+                while ((n = fread(b, 1, sizeof b, f)) > 0)
+                {
+                    ini.append(b, n);
+                    if (ini.size() > size_t(1024) * 1024)
+                    {
+                        fclose(f);
+                        return false;
+                    }
+                }
+                bool mal = ferror(f) != 0;
+                fclose(f);
+                if (mal)
+                    return false;
+            }
+            std::string salto = ini.find("\r\n") != std::string::npos
+                                    ? "\r\n"
+                                    : "\n";
+            // Parto en lineas con su final, para no cambiar ni un salto.
+            std::vector<std::string> lineas;
+            for (size_t i = 0; i < ini.size();)
+            {
+                size_t fin = ini.find('\n', i);
+                if (fin == std::string::npos)
+                {
+                    lineas.push_back(ini.substr(i));
+                    break;
+                }
+                lineas.push_back(ini.substr(i, fin - i + 1));
+                i = fin + 1;
+            }
+            std::string seccion;
+            int enTelegram = -1, enOtra = -1, cabeceraTelegram = -1;
+            for (size_t li = 0; li < lineas.size(); li++)
+            {
+                std::string sinFinal = lineas[li];
+                while (!sinFinal.empty() &&
+                       (sinFinal.back() == '\n' || sinFinal.back() == '\r'))
+                    sinFinal.pop_back();
+                std::string limpia = trimStr(sinFinal);
+                if (limpia.empty() || limpia[0] == ';' || limpia[0] == '#')
+                    continue; // Un comentario no es mi clave
+                if (limpia.front() == '[' && limpia.back() == ']')
+                {
+                    seccion = minusculas(trimStr(
+                        limpia.substr(1, limpia.size() - 2)));
+                    if (seccion == "telegram" && cabeceraTelegram < 0)
+                        cabeceraTelegram = int(li);
+                    continue;
+                }
+                size_t eq = sinFinal.find('=');
+                if (eq == std::string::npos ||
+                    minusculas(trimStr(sinFinal.substr(0, eq))) !=
+                        "cada_minutos")
+                    continue;
+                if (seccion == "telegram" && enTelegram < 0)
+                    enTelegram = int(li);
+                else if (enOtra < 0)
+                    enOtra = int(li);
+            }
+            int donde = enTelegram >= 0 ? enTelegram : enOtra;
+            if (donde >= 0)
+            {
+                std::string &linea = lineas[size_t(donde)];
+                size_t eq = linea.find('=');
+                size_t p = eq + 1;
+                while (p < linea.size() && (linea[p] == ' ' || linea[p] == '\t'))
+                    p++;
+                size_t q = p;
+                while (q < linea.size() &&
+                       std::string(" \t\r\n;#").find(linea[q]) ==
+                           std::string::npos)
+                    q++;
+                linea.replace(p, q - p, std::to_string(v));
+            }
+            else if (cabeceraTelegram >= 0)
+            {
+                if (lineas[size_t(cabeceraTelegram)].empty() ||
+                    lineas[size_t(cabeceraTelegram)].back() != '\n')
+                    lineas[size_t(cabeceraTelegram)] += salto;
+                lineas.insert(lineas.begin() + cabeceraTelegram + 1,
+                              "cada_minutos = " + std::to_string(v) + salto);
+            }
+            else
+            {
+                if (!ini.empty() && ini.back() != '\n')
+                    lineas.push_back(salto);
+                lineas.push_back(salto + "[telegram]" + salto +
+                                 "cada_minutos = " + std::to_string(v) +
+                                 salto);
+            }
+            std::string todo;
+            for (auto &l : lineas)
+                todo += l;
+            return escribeAtomico(path, todo);
+        }
         const uint32_t M46_RGB[16] = {0x000000, 0xFFFFFF, 0xFF0000, 0x00FF00, 0x0000FF, 0xFFFF00,
                                       0x00FFFF, 0xFF00FF, 0xFF8000, 0xFF80C0, 0x8000FF, 0x804000,
                                       0x808080, 0x80FF80, 0x80C0FF, 0x000000};
@@ -313,102 +499,452 @@ namespace m8ax
 
     void WebServer::start()
     {
-        if (cfg_.webPort <= 0 || running_.exchange(true))
+        std::lock_guard<std::mutex> ciclo(cicloMu_);
+        auto e = estado_;
+        if (e->cfg.webPort <= 0)
             return;
-        thread_ = std::thread(&WebServer::loop, this);
+        if (e->running.load() &&
+            e->hiloGeneracion.load() == e->generacion.load())
+            return; // Ya estoy escuchando, o reintentandolo
+        if (thread_.joinable())
+        {
+            // Mi hilo anterior murio o paro: lo junto antes de asignar
+            // otro, que asignar sobre un joinable es std::terminate.
+            if (thread_.get_id() == std::this_thread::get_id())
+                thread_.detach();
+            else
+                thread_.join();
+        }
+        uint64_t gen;
+        {
+            std::lock_guard<std::mutex> lk(e->esperaMu);
+            gen = ++e->generacion;
+            e->running = true;
+            e->hiloGeneracion = gen;
+        }
+        try
+        {
+            thread_ = std::thread(&WebServer::loop, e, gen);
+        }
+        catch (...)
+        {
+            {
+                std::lock_guard<std::mutex> lk(e->esperaMu);
+                e->running = false;
+                e->hiloGeneracion = 0;
+            }
+            try
+            {
+                e->state.log("M8AX - Servidor Web: No Pude Crear El Hilo");
+            }
+            catch (...)
+            {
+            }
+        }
     }
     void WebServer::stop()
     {
-        if (!running_.exchange(false))
-            return;
-        intptr_t s = listenSock_.exchange(-1);
-        if (s >= 0)
+        std::lock_guard<std::mutex> ciclo(cicloMu_);
+        auto e = estado_;
         {
-            // En Linux/Android Cerrar El Socket Desde Otro Hilo No
-            // Despierta El accept(): Se Quedaba Esperando Para
-            // Siempre, Parar No Volvia Y Al Guardar Config El
-            // Minero No Rearrancaba Nunca. shutdown Si Lo Despierta.
-#ifdef _WIN32
-            shutdown(sock_t(s), SD_BOTH);
-#else
-            shutdown(sock_t(s), SHUT_RDWR);
-#endif
-            closeSock(sock_t(s));
+            std::lock_guard<std::mutex> lk(e->esperaMu);
+            e->running = false;
+            ++e->generacion; // Lo viejo ya no vuelve a escuchar
+        }
+        e->esperaCv.notify_all();
+        {
+            // Solo apago el socket, lo cierra mi hilo una sola vez.
+            // Con listenMu cogido el numero no se recicla entre medias.
+            std::lock_guard<std::mutex> lk(e->listenMu);
+            intptr_t s = e->listenSock.load();
+            if (s >= 0)
+                apagaSock(sock_t(s));
         }
         if (thread_.joinable())
-            thread_.join();
+        {
+            if (thread_.get_id() == std::this_thread::get_id())
+                thread_.detach();
+            else
+                thread_.join();
+        }
+        // Apago los clientes y espero a que acaben: al guardar config
+        // no queda ningun hilo tocando el servidor viejo.
+        std::unique_lock<std::mutex> lk(e->clientesMu);
+        for (auto &kv : e->clientes)
+            if (kv.second != std::this_thread::get_id())
+                apagaSock(sock_t(kv.first));
+        e->clientesCv.wait(lk, [&]
+                           {
+                               for (auto &kv : e->clientes)
+                                   if (kv.second !=
+                                       std::this_thread::get_id())
+                                       return false;
+                               return true;
+                           });
     }
 
-    void WebServer::loop()
+    void WebServer::loop(std::shared_ptr<Estado> e, uint64_t gen)
     {
+        struct Fin
+        {
+            std::shared_ptr<Estado> e;
+            uint64_t gen;
+            ~Fin()
+            {
+                uint64_t esperado = gen;
+                e->hiloGeneracion.compare_exchange_strong(esperado, 0);
+            }
+        } fin{e, gen};
+        auto sigue = [&]
+        { return e->running.load() && e->generacion.load() == gen; };
+        auto espera = [&](int ms)
+        {
+            std::unique_lock<std::mutex> lk(e->esperaMu);
+            e->esperaCv.wait_for(lk, std::chrono::milliseconds(ms),
+                                 [&] { return !sigue(); });
+        };
 #ifdef _WIN32
         WSADATA wsa;
         WSAStartup(MAKEWORD(2, 2), &wsa);
 #endif
-        sock_t ls = socket(AF_INET, SOCK_STREAM, 0);
-        if (ls == sock_t(-1))
+        int esperaFallo = 250;
+        bool avisoFallo = false;
+        bool servido = false;
+        while (sigue())
         {
-            running_ = false;
-            return;
-        }
-        int one = 1;
-        setsockopt(ls, SOL_SOCKET, SO_REUSEADDR, (const char *)&one, sizeof one);
-        sockaddr_in addr{};
-        addr.sin_family = AF_INET;
-        addr.sin_addr.s_addr = INADDR_ANY;
-        addr.sin_port = htons(uint16_t(cfg_.webPort));
-        if (bind(ls, (sockaddr *)&addr, sizeof addr) != 0 || listen(ls, 8) != 0)
-        {
-            closeSock(ls);
-            running_ = false;
-            state_.log("M8AX - Servidor Web: Puerto Ocupado, No Arranca");
-            return;
-        }
-        listenSock_ = intptr_t(ls);
-        state_.log("M8AX - Servidor Web En http://IP-DEL-MOVIL:" +
-                   std::to_string(cfg_.webPort));
-        while (running_)
-        {
-            sock_t c = accept(ls, nullptr, nullptr);
-            if (c == sock_t(-1))
-                break;
-            // Tope De Conexiones: Sin Esto, Abrir Conexiones Sin Parar
-            // Era Abrir Hilos Sin Parar.
-            if (conexiones_.fetch_add(1) >= 16)
+            try
             {
-                conexiones_--;
-                closeSock(c);
-                continue;
-            }
-            std::thread([this, c]
+                sock_t ls = socket(AF_INET, SOCK_STREAM, 0);
+                if (ls == sock_t(-1))
+                {
+                    if (sigue() && !avisoFallo)
+                    {
+                        e->state.log("M8AX - Servidor Web: Sin Socket, "
+                                     "Lo Reintento");
+                        avisoFallo = true;
+                    }
+                    espera(esperaFallo);
+                    esperaFallo = std::min(esperaFallo * 2, 30000);
+                    continue;
+                }
+                // Si algo lanza a mitad, mi socket se cierra igual y
+                // una sola vez, no queda el puerto cogido para siempre.
+                struct CierreListener
+                {
+                    std::shared_ptr<Estado> e;
+                    sock_t ls;
+                    bool activo = true;
+                    void cierra()
+                    {
+                        if (!activo)
+                            return;
+                        activo = false;
+                        std::lock_guard<std::mutex> lk(e->listenMu);
+                        if (e->listenSock.load() == intptr_t(ls))
+                            e->listenSock = -1;
+                        closeSock(ls);
+                    }
+                    ~CierreListener() { cierra(); }
+                } cierreListener{e, ls};
+                int one = 1;
+                setsockopt(ls, SOL_SOCKET, SO_REUSEADDR, (const char *)&one,
+                           sizeof one);
+                sockaddr_in addr{};
+                addr.sin_family = AF_INET;
+                addr.sin_addr.s_addr = INADDR_ANY;
+                addr.sin_port = htons(uint16_t(e->cfg.webPort));
+                if (bind(ls, (sockaddr *)&addr, sizeof addr) != 0 ||
+                    listen(ls, 32) != 0)
+                {
+                    if (sigue() && !avisoFallo)
+                    {
+                        e->state.log("M8AX - Servidor Web: Puerto Ocupado, "
+                                     "Lo Reintento Hasta Que Quede Libre");
+                        avisoFallo = true;
+                    }
+                    espera(esperaFallo);
+                    esperaFallo = std::min(esperaFallo * 2, 30000);
+                    continue;
+                }
+                {
+                    std::lock_guard<std::mutex> lk(e->listenMu);
+                    if (!sigue())
+                        break;
+                    e->listenSock = intptr_t(ls);
+                }
+                if (!servido)
+                {
+                    if (avisoFallo)
+                        e->state.log("M8AX - Servidor Web: Puerto Libre, "
+                                     "Ya Escucho Otra Vez");
+                    e->state.log("M8AX - Servidor Web En http://IP-DEL-MOVIL:" +
+                                 std::to_string(e->cfg.webPort));
+                    servido = true;
+                }
+                else
+                {
+                    e->state.log("M8AX - Servidor Web: Socket Recreado, "
+                                 "Sigo Escuchando En El Puerto " +
+                                 std::to_string(e->cfg.webPort));
+                }
+                avisoFallo = false;
+                int fallosAccept = 0;
+                bool avisoAccept = false;
+                while (sigue())
+                {
+                    sock_t cliente = accept(ls, nullptr, nullptr);
+                    if (cliente == sock_t(-1))
+                    {
+                        if (!sigue())
+                            break;
+                        int err = errorSocket();
+                        // Un accept que falla una vez no me mata la web:
+                        // espero un poco y sigo con el mismo socket.
+                        bool sinRecursos =
+#ifdef _WIN32
+                            err == WSAEMFILE || err == WSAENOBUFS;
+#else
+                            err == EMFILE || err == ENFILE ||
+                            err == ENOBUFS || err == ENOMEM;
+#endif
+                        bool pasajero = sinRecursos ||
+#ifdef _WIN32
+                            err == WSAEINTR || err == WSAECONNABORTED ||
+                            err == WSAEWOULDBLOCK || err == WSAETIMEDOUT ||
+                            err == WSAECONNRESET;
+#else
+                            err == EINTR || err == ECONNABORTED ||
+                            err == EAGAIN || err == EWOULDBLOCK;
+#endif
+                        if (pasajero)
                         {
-                            try
+                            if (sinRecursos && !avisoAccept)
                             {
-                                handle(intptr_t(c));
+                                e->state.log("M8AX - Servidor Web: Sin "
+                                             "Recursos Para Accept, Espero "
+                                             "Y Sigo");
+                                avisoAccept = true;
                             }
-                            catch (...)
-                            {
-                                closeSock(c); // Nada De La Web Tumba El Minero
-                            }
-                            conexiones_--;
-                        })
-                .detach();
+                            espera(sinRecursos ? 500 : 20);
+                            continue;
+                        }
+                        if (++fallosAccept < 5)
+                        {
+                            espera(100 * fallosAccept);
+                            continue;
+                        }
+                        e->state.log("M8AX - Servidor Web: Accept Fallando, "
+                                     "Recreo El Socket Y Sigo");
+                        break;
+                    }
+                    fallosAccept = 0;
+                    avisoAccept = false;
+                    esperaFallo = 250;
+                    // Tope De Conexiones: Sin Esto, Abrir Conexiones Sin
+                    // Parar Era Abrir Hilos Sin Parar.
+                    try
+                    {
+                        bool lleno = false;
+                        {
+                            std::lock_guard<std::mutex> lk(e->clientesMu);
+                            if (e->clientes.size() >= 16)
+                                lleno = true;
+                            else
+                                e->clientes[intptr_t(cliente)] =
+                                    std::thread::id{};
+                        }
+                        if (lleno)
+                        {
+                            closeSock(cliente);
+                            continue;
+                        }
+                        std::thread([e, cliente]
+                                    {
+                                        try
+                                        {
+                                            {
+                                                std::lock_guard<std::mutex> lk(
+                                                    e->clientesMu);
+                                                auto it = e->clientes.find(
+                                                    intptr_t(cliente));
+                                                if (it != e->clientes.end())
+                                                    it->second =
+                                                        std::this_thread::
+                                                            get_id();
+                                            }
+                                            handle(e, intptr_t(cliente));
+                                        }
+                                        catch (...)
+                                        {
+                                            // Nada de la web tumba el minero.
+                                            // Si handle no llego a cerrar, lo
+                                            // cierro aqui; si ya cerro, no
+                                            // esta registrado y no se repite.
+                                            {
+                                                std::lock_guard<std::mutex> lk(
+                                                    e->clientesMu);
+                                                if (e->clientes.erase(
+                                                        intptr_t(cliente)))
+                                                    closeSock(cliente);
+                                            }
+                                            e->clientesCv.notify_all();
+                                        }
+                                    })
+                            .detach();
+                    }
+                    catch (...)
+                    {
+                        {
+                            std::lock_guard<std::mutex> lk(e->clientesMu);
+                            e->clientes.erase(intptr_t(cliente));
+                            closeSock(cliente);
+                        }
+                        e->clientesCv.notify_all();
+                        espera(100);
+                    }
+                }
+                cierreListener.cierra(); // Una sola vez, y lo cierro yo
+                if (sigue())
+                {
+                    espera(esperaFallo);
+                    esperaFallo = std::min(esperaFallo * 2, 30000);
+                }
+            }
+            catch (...)
+            {
+                if (sigue())
+                {
+                    if (!avisoFallo)
+                    {
+                        e->state.log("M8AX - Servidor Web: Fallo Interno, "
+                                     "Lo Reintento");
+                        avisoFallo = true;
+                    }
+                    espera(esperaFallo);
+                    esperaFallo = std::min(esperaFallo * 2, 30000);
+                }
+            }
         }
-        closeSock(ls);
     }
 
-    void WebServer::handle(intptr_t raw)
+    void WebServer::handle(std::shared_ptr<Estado> e, intptr_t raw)
     {
         sock_t s = sock_t(raw);
-        // 60 s De Timeout, Que Un Cliente A Medias No Me Cuelgue El Hilo.
+        // Cierro mi socket una sola vez, salga por donde salga, y me
+        // quito del registro para que stop() sepa que ya acabe.
+        struct Cierre
+        {
+            std::shared_ptr<Estado> e;
+            sock_t s;
+            ~Cierre()
+            {
+                {
+                    std::lock_guard<std::mutex> lk(e->clientesMu);
+                    e->clientes.erase(intptr_t(s));
+                    closeSock(s);
+                }
+                e->clientesCv.notify_all();
+            }
+        } cierre{e, s};
+        Config &cfg = e->cfg;
+        MinerStats &stats = e->stats;
+        MarketData &data = e->data;
+        AppState &state = e->state;
+        SdCard &sd = e->sd;
+        int threads = e->threads;
+        // Plazo total, no solo por trozo: un cliente a gotas no me
+        // deja el hilo cogido para siempre. Cabecera 60 s, todo 300 s.
+        auto inicio = std::chrono::steady_clock::now();
+        auto limite = inicio + std::chrono::seconds(300);
+        auto limiteCabecera = inicio + std::chrono::seconds(60);
+        auto ajustaTimeout =
+            [&](std::chrono::steady_clock::time_point hasta)
+        {
+            auto queda = std::chrono::duration_cast<std::chrono::milliseconds>(
+                             hasta - std::chrono::steady_clock::now())
+                             .count();
+            if (queda <= 0)
+                return false;
+            long ms = long(std::min<long long>(60000, std::max<long long>(1, queda)));
 #ifdef _WIN32
-        DWORD timeoutMs = 60000;
-        setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, (const char *)&timeoutMs,
-                   sizeof timeoutMs);
+            DWORD timeoutMs = DWORD(ms);
+            setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, (const char *)&timeoutMs,
+                       sizeof timeoutMs);
+            setsockopt(s, SOL_SOCKET, SO_SNDTIMEO, (const char *)&timeoutMs,
+                       sizeof timeoutMs);
 #else
-        timeval tv{60, 0};
-        setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
+            timeval tv{ms / 1000, (ms % 1000) * 1000};
+            setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
+            setsockopt(s, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof tv);
 #endif
+            return true;
+        };
+        auto enviaTodo = [&](const char *datos, size_t tam)
+        {
+            size_t enviado = 0;
+            while (enviado < tam)
+            {
+                if (!ajustaTimeout(limite))
+                    return false;
+                int trozo = int(std::min<size_t>(tam - enviado, 65536));
+                int n = int(::send(s, datos + enviado, trozo, MSG_NOSIGNAL));
+                if (n < 0 &&
+#ifdef _WIN32
+                    errorSocket() == WSAEINTR
+#else
+                    errorSocket() == EINTR
+#endif
+                )
+                    continue;
+                if (n <= 0)
+                    return false;
+                enviado += size_t(n);
+            }
+            return true;
+        };
+        auto recibe = [&](char *datos, size_t tam,
+                          std::chrono::steady_clock::time_point hasta)
+        {
+            while (true)
+            {
+                if (!ajustaTimeout(hasta))
+                    return -1;
+                int n = int(recv(s, datos, int(tam), 0));
+                if (n < 0 &&
+#ifdef _WIN32
+                    errorSocket() == WSAEINTR
+#else
+                    errorSocket() == EINTR
+#endif
+                )
+                    continue;
+                return n;
+            }
+        };
+        // Reserva de memoria entre todos los clientes: 16 subidas de
+        // 50 MB a la vez me dejaban el movil sin RAM.
+        struct Reserva
+        {
+            std::shared_ptr<Estado> e;
+            int64_t n;
+            bool ok;
+            Reserva(std::shared_ptr<Estado> estado, int64_t bytes)
+                : e(estado), n(bytes), ok(true)
+            {
+                if (n > 0 &&
+                    e->memoriaReservada.fetch_add(n) + n >
+                        int64_t(112) * 1024 * 1024)
+                {
+                    e->memoriaReservada -= n;
+                    ok = false;
+                }
+            }
+            ~Reserva()
+            {
+                if (ok && n > 0)
+                    e->memoriaReservada -= n;
+            }
+        };
         auto send = [&](int code, const std::string &type, const std::string &data,
                         const std::string &extra = "")
         {
@@ -419,16 +955,8 @@ namespace m8ax
                      code, code == 200 ? "OK" : code == 401 ? "Unauthorized"
                                                             : "Error",
                      type.c_str(), data.size(), extra.c_str());
-            std::string out = std::string(h) + data;
-            size_t sent = 0;
-            while (sent < out.size())
-            {
-                int n = int(::send(s, out.data() + sent, int(out.size() - sent), 0));
-                if (n <= 0)
-                    break;
-                sent += size_t(n);
-            }
-            closeSock(s);
+            enviaTodo(h, std::strlen(h));
+            enviaTodo(data.data(), data.size());
         };
         auto text = [&](int code, const std::string &data)
         {
@@ -442,7 +970,9 @@ namespace m8ax
         size_t headerEnd = std::string::npos;
         while (req.size() < size_t(64) * 1024)
         {
-            int n = int(recv(s, buf, sizeof buf, 0));
+            int n = recibe(buf,
+                           std::min(sizeof buf, size_t(64) * 1024 - req.size()),
+                           limiteCabecera);
             if (n <= 0)
                 break;
             req.append(buf, size_t(n));
@@ -451,10 +981,7 @@ namespace m8ax
                 break;
         }
         if (headerEnd == std::string::npos)
-        {
-            closeSock(s);
             return;
-        }
         std::string head = req.substr(0, headerEnd);
         std::string method, target;
         {
@@ -476,18 +1003,18 @@ namespace m8ax
         // Formularios A Mi Minero Ni Un Dominio De Fuera Apuntar A El.
         // Sin Clave Sigue Valiendo En Tu Red, Como Siempre.
         std::string host = cabecera(head, "Host");
-        if (!webHostValido(host, cfg_.webPort))
+        if (!webHostValido(host, cfg.webPort))
             return text(403, "Host No Valido");
         std::string origen = cabecera(head, "Origin");
         if (origen.empty())
             origen = cabecera(head, "Referer");
-        if (!origen.empty() && !webOrigenValido(origen, host, cfg_.webPort))
+        if (!origen.empty() && !webOrigenValido(origen, host, cfg.webPort))
             return text(403, "Origen No Valido");
         if (method == "POST" && origen.empty())
             return text(403, "Origen No Valido");
         // Clave Opcional De config.ini, Nunca Una Fija Del Firmware.
         // Se Mira Antes De Leer El Cuerpo, No Despues De 50 MB.
-        if (!cfg_.webPassword.empty())
+        if (!cfg.webPassword.empty())
         {
             std::string auth;
             size_t ap = buscaCabecera(head, "Authorization: Basic ");
@@ -496,7 +1023,7 @@ namespace m8ax
                 size_t e = head.find("\r\n", ap);
                 auth = base64Decode(head.substr(ap + 21, e - ap - 21));
             }
-            std::string want = cfg_.webUser + ":" + cfg_.webPassword;
+            std::string want = cfg.webUser + ":" + cfg.webPassword;
             if (auth != want)
             {
                 send(401, "text/plain; charset=utf-8", "Clave Necesaria",
@@ -523,22 +1050,34 @@ namespace m8ax
                                           : int64_t(1024) * 1024;
         if (contentLength > topeCuerpo)
             return text(413, "Fichero Demasiado Grande ( Max 50 MB )");
+        // Cuento el cuerpo y su copia al procesarlo, que es lo que
+        // de verdad ocupa una subida en memoria.
+        Reserva reserva(e, contentLength * 2);
+        if (!reserva.ok)
+            return text(503, "Servidor Web Ocupado, Intentalo Otra Vez");
         if (buscaCabecera(head, "Expect:") != std::string::npos &&
             buscaCabecera(head, "100-continue") != std::string::npos)
         {
             const char *ok = "HTTP/1.1 100 Continue\r\n\r\n";
-            ::send(s, ok, int(std::strlen(ok)), 0);
+            enviaTodo(ok, std::strlen(ok));
         }
         std::string body = req.substr(headerEnd + 4);
+        if (int64_t(body.size()) > contentLength)
+            body.resize(size_t(contentLength));
         while (int64_t(body.size()) < contentLength)
         {
-            int n = int(recv(s, buf, sizeof buf, 0));
+            int n = recibe(buf,
+                           std::min(sizeof buf,
+                                    size_t(contentLength - int64_t(body.size()))),
+                           limite);
             if (n <= 0)
                 break;
             body.append(buf, size_t(n));
         }
-        if (int64_t(body.size()) > contentLength)
-            body.resize(size_t(contentLength));
+        // Cuerpo a medias no se procesa: ni un POST cortado me cambia
+        // una pantalla ni una subida cortada me guarda medio fichero.
+        if (int64_t(body.size()) < contentLength)
+            return text(400, "Peticion No Valida");
         // POST De Formulario: Los Parametros Pueden Venir En El Cuerpo
         std::string params = query;
         if (method == "POST" && body.find('=') != std::string::npos &&
@@ -557,17 +1096,17 @@ namespace m8ax
             std::string city;
             int64_t height = 0;
             {
-                std::lock_guard<std::mutex> lk(data_.mutex);
-                btc = data_.btcUsd;
-                temp = data_.temperature;
-                city = data_.city;
-                height = data_.blockHeight;
+                std::lock_guard<std::mutex> lk(data.mutex);
+                btc = data.btcUsd;
+                temp = data.temperature;
+                city = data.city;
+                height = data.blockHeight;
             }
             std::string workerName, engineName;
             {
-                std::lock_guard<std::mutex> lk(stats_.textMutex);
-                workerName = stats_.workerName;
-                engineName = stats_.engineName;
+                std::lock_guard<std::mutex> lk(stats.textMutex);
+                workerName = stats.workerName;
+                engineName = stats.engineName;
             }
             static const char *NOCHE_TXT[3] = {"Noche: Off (Normal)",
                                                "Noche: Atenuada Al 25%",
@@ -575,7 +1114,7 @@ namespace m8ax
             static const char *HORARIO_TXT[4] = {"", "Minar Todo El Tiempo",
                                                  "Minar Por El Día De 8h A 20h",
                                                  "Minar De 20h A 8h Por La Noche"};
-            int horario = state_.horario.load();
+            int horario = state.horario.load();
             if (horario < 1 || horario > 3)
                 horario = 1;
             char b[1536];
@@ -590,26 +1129,26 @@ namespace m8ax
                      "<span id=nocheEstado>%s</span> | Horario: "
                      "<span data-horario=%d>%s</span><br>"
                      "BTC $%.0f | Bloque %lld | %s %.1f C",
-                     formatHashrate(stats_.hashrate.load()).c_str(),
-                     htmlEsc(cfg_.pool).c_str(), cfg_.port,
+                     formatHashrate(stats.hashrate.load()).c_str(),
+                     htmlEsc(cfg.pool).c_str(), cfg.port,
                      htmlEsc(workerName).c_str(),
-                     stats_.authorized.load()  ? "Autorizado"
-                     : stats_.connected.load() ? "Conectado, Sin Autorizar"
+                     stats.authorized.load()  ? "Autorizado"
+                     : stats.connected.load() ? "Conectado, Sin Autorizar"
                                                : "Sin Conexion",
-                     (unsigned long long)stats_.shares32bit.load(),
-                     (unsigned long long)stats_.sharesSent.load(),
-                     (unsigned long long)stats_.sharesAccepted.load(),
-                     (unsigned long long)stats_.sharesRejected.load(),
-                     stats_.bestDifficulty.load(), stats_.poolDifficulty.load(),
-                     stats_.suggestedDifficulty.load(),
-                     (unsigned long long)stats_.templates.load(),
-                     state_.autoMode.load() ? "On" : "Off",
-                     state_.screen.load() + 1,
-                     state_.screenOn.load() ? "On" : "Off",
-                     state_.ledsOff.load() ? "Off" : "On",
-                     state_.brightness.load(), threads_,
+                     (unsigned long long)stats.shares32bit.load(),
+                     (unsigned long long)stats.sharesSent.load(),
+                     (unsigned long long)stats.sharesAccepted.load(),
+                     (unsigned long long)stats.sharesRejected.load(),
+                     stats.bestDifficulty.load(), stats.poolDifficulty.load(),
+                     stats.suggestedDifficulty.load(),
+                     (unsigned long long)stats.templates.load(),
+                     state.autoMode.load() ? "On" : "Off",
+                     state.screen.load() + 1,
+                     state.screenOn.load() ? "On" : "Off",
+                     state.ledsOff.load() ? "Off" : "On",
+                     state.brightness.load(), threads,
                      htmlEsc(engineName).c_str(),
-                     NOCHE_TXT[state_.nightMode.load() % 3], horario,
+                     NOCHE_TXT[state.nightMode.load() % 3], horario,
                      HORARIO_TXT[horario], btc,
                      (long long)height, htmlEsc(city).c_str(), temp);
             return std::string(b);
@@ -617,14 +1156,14 @@ namespace m8ax
         if (path == "/estado")
             return send(200, "text/html; charset=utf-8", estadoHtml());
         if (path == "/h")
-            return text(200, formatHashrate(stats_.hashrate.load()));
+            return text(200, formatHashrate(stats.hashrate.load()));
         if (path == "/e")
         {
             char r[32];
-            snprintf(r, sizeof r, "%d,%d,%d,%d,%d", state_.screenOn.load() ? 1 : 0,
-                     nowEpoch() < state_.blinkUntilEpoch.load() ? 1 : 0,
-                     state_.ledsOff.load() ? 0 : 1, state_.screen.load(),
-                     state_.autoMode.load() ? 1 : 0);
+            snprintf(r, sizeof r, "%d,%d,%d,%d,%d", state.screenOn.load() ? 1 : 0,
+                     nowEpoch() < state.blinkUntilEpoch.load() ? 1 : 0,
+                     state.ledsOff.load() ? 0 : 1, state.screen.load(),
+                     state.autoMode.load() ? 1 : 0);
             return text(200, r);
         }
         if (path == "/s" && method == "POST")
@@ -634,17 +1173,17 @@ namespace m8ax
             int n = std::atoi(param(params, "n").c_str());
             if (n < 0 || n >= SCREEN_COUNT)
                 return text(400, "Pantalla No Valida");
-            state_.screen = n;
-            state_.log("M8AX - Pantalla Web: " + std::string(screenName(n)));
+            state.screen = n;
+            state.log("M8AX - Pantalla Web: " + std::string(screenName(n)));
             return text(200, "OK");
         }
         if (path == "/a" && method == "POST")
         {
             bool v = hasParam(params, "v") ? std::atoi(param(params, "v").c_str()) != 0
-                                           : !state_.autoMode.load();
-            state_.autoMode = v;
-            state_.avisaModoAuto(v);
-            state_.log(std::string("M8AX - Web: Modo Auto ") + (v ? "On" : "Off"));
+                                           : !state.autoMode.load();
+            state.autoMode = v;
+            state.avisaModoAuto(v);
+            state.log(std::string("M8AX - Web: Modo Auto ") + (v ? "On" : "Off"));
             return text(200, v ? "Modo Auto: On" : "Modo Auto: Off");
         }
         if (path == "/t" && method == "POST")
@@ -652,42 +1191,21 @@ namespace m8ax
             int v = std::atoi(param(params, "v").c_str());
             if (v < 5 || v > 1440)
                 return text(400, "Tiempo No Valido (5 a 1440)");
-            if (v != state_.telegramMinutes.load())
+            if (v != state.telegramMinutes.load())
             {
-                state_.telegramMinutes = v;
-                state_.telegramIntervalChanged = true;
+                state.telegramMinutes = v;
+                state.telegramIntervalChanged = true;
                 // Se Guarda En config.ini, Que En El PC Hace De NVS Del Firmware
-                std::string ini;
-                FILE *f = fopen(cfg_.path.c_str(), "rb");
-                if (f)
+                bool guardado;
                 {
-                    char b2[8192];
-                    size_t n;
-                    while ((n = fread(b2, 1, sizeof b2, f)) > 0)
-                        ini.append(b2, n);
-                    fclose(f);
+                    std::lock_guard<std::mutex> lk(e->configMu);
+                    guardado = guardaMinutosTelegram(cfg.path, v);
                 }
-                size_t kp = ini.find("cada_minutos");
-                if (kp != std::string::npos)
-                {
-                    size_t eq = ini.find('=', kp);
-                    size_t eol = ini.find('\n', kp);
-                    if (eq != std::string::npos)
-                        ini.replace(eq + 1, (eol == std::string::npos ? ini.size() : eol) - eq - 1,
-                                    " " + std::to_string(v));
-                }
-                else
-                {
-                    ini += "\n[telegram]\ncada_minutos = " + std::to_string(v) + "\n";
-                }
-                f = fopen(cfg_.path.c_str(), "wb");
-                if (f)
-                {
-                    fwrite(ini.data(), 1, ini.size(), f);
-                    fclose(f);
-                }
+                if (!guardado)
+                    state.log("M8AX - Web: No Pude Guardar Telegram En "
+                              "config.ini");
             }
-            state_.log("M8AX - Web: Telegram/SdCard Cada " + std::to_string(v) + " Minutos");
+            state.log("M8AX - Web: Telegram/SdCard Cada " + std::to_string(v) + " Minutos");
             return text(200, "Telegram/SdCard Cada " + telegramMinutesText(v));
         }
         if (path == "/horario" && method == "POST")
@@ -695,57 +1213,60 @@ namespace m8ax
             int v = std::atoi(param(params, "v").c_str());
             if (v < 1 || v > 3)
                 return text(400, "Horario No Valido");
-            state_.horario = v;
+            state.horario = v;
             // Se Graba En config.ini Igual Que Desde El Menu, Que Si
             // Reinicia Siga Como Lo Dejo.
-            guardaHorarioEnConfig(cfg_.path, v);
+            {
+                std::lock_guard<std::mutex> lk(e->configMu);
+                guardaHorarioEnConfig(cfg.path, v);
+            }
             static const char *HORARIO[4] = {"", "Minar Todo El Tiempo",
                                              "Minar Por El Día De 8h A 20h",
                                              "Minar De 20h A 8h Por La Noche"};
-            state_.log(std::string("M8AX - Web: Horario ") + HORARIO[v]);
+            state.log(std::string("M8AX - Web: Horario ") + HORARIO[v]);
             return text(200, std::string("Horario: ") + HORARIO[v]);
         }
         if (path == "/l" && method == "POST")
         {
-            state_.screenOn = !state_.screenOn.load();
-            state_.log(std::string("M8AX - Web: Pantalla ") +
-                       (state_.screenOn.load() ? "On" : "Off"));
-            return text(200, state_.screenOn.load() ? "Pantalla: On" : "Pantalla: Off");
+            state.screenOn = !state.screenOn.load();
+            state.log(std::string("M8AX - Web: Pantalla ") +
+                       (state.screenOn.load() ? "On" : "Off"));
+            return text(200, state.screenOn.load() ? "Pantalla: On" : "Pantalla: Off");
         }
         if (path == "/p" && method == "POST")
         {
-            bool on = nowEpoch() < state_.blinkUntilEpoch.load();
-            state_.blinkUntilEpoch = on ? 0 : nowEpoch() + 60;
-            state_.log(std::string("M8AX - Web: Parpadeo ") + (on ? "Off" : "60 S"));
+            bool on = nowEpoch() < state.blinkUntilEpoch.load();
+            state.blinkUntilEpoch = on ? 0 : nowEpoch() + 60;
+            state.log(std::string("M8AX - Web: Parpadeo ") + (on ? "Off" : "60 S"));
             return text(200, on ? "Parpadeo: Off" : "Parpadeo: 60 S");
         }
         if (path == "/led" && method == "POST")
         {
-            state_.ledsOff = !state_.ledsOff.load();
-            state_.log(std::string("M8AX - Web: LEDs ") +
-                       (state_.ledsOff.load() ? "Off" : "On"));
-            return text(200, state_.ledsOff.load() ? "LEDs: Off" : "LEDs: On");
+            state.ledsOff = !state.ledsOff.load();
+            state.log(std::string("M8AX - Web: LEDs ") +
+                       (state.ledsOff.load() ? "Off" : "On"));
+            return text(200, state.ledsOff.load() ? "LEDs: Off" : "LEDs: On");
         }
         if (path == "/n" && method == "POST")
         {
             // 0 Normal, 1 Al 25%, 2 Apagada Y Vuelta A 0. Lo Aplica Main.
-            state_.nightMode = (state_.nightMode.load() + 1) % 3;
+            state.nightMode = (state.nightMode.load() + 1) % 3;
             static const char *NOCHE[3] = {"Noche: Off (Normal)",
                                            "Noche: Atenuada Al 25%",
                                            "Noche: Pantalla Apagada"};
-            state_.log(std::string("M8AX - Web: ") + NOCHE[state_.nightMode.load()]);
-            return text(200, NOCHE[state_.nightMode.load()]);
+            state.log(std::string("M8AX - Web: ") + NOCHE[state.nightMode.load()]);
+            return text(200, NOCHE[state.nightMode.load()]);
         }
         if (path == "/b" && method == "POST")
         {
             if (!hasParam(params, "v"))
                 return text(400, "Falta El Valor");
-            int old = state_.brightness.load();
-            state_.brightness = std::clamp(std::atoi(param(params, "v").c_str()), 10, 255);
-            if (std::abs(state_.brightness.load() - old) >= 16)
-                state_.log("M8AX - Web: Brillo " +
-                           std::to_string(state_.brightness.load()));
-            return text(200, "Brillo: " + std::to_string(state_.brightness.load()));
+            int old = state.brightness.load();
+            state.brightness = std::clamp(std::atoi(param(params, "v").c_str()), 10, 255);
+            if (std::abs(state.brightness.load() - old) >= 16)
+                state.log("M8AX - Web: Brillo " +
+                           std::to_string(state.brightness.load()));
+            return text(200, "Brillo: " + std::to_string(state.brightness.load()));
         }
         if (path == "/m" && method == "POST")
         {
@@ -760,27 +1281,27 @@ namespace m8ax
                 hex = hex.substr(hex.size() - need);
             if (hex.size() != need)
                 return text(400, "Mensaje No Valido");
-            std::lock_guard<std::mutex> lk(state_.msgMutex);
-            state_.msgPixels.assign(need, 0);
+            std::lock_guard<std::mutex> lk(state.msgMutex);
+            state.msgPixels.assign(need, 0);
             for (size_t i = 0; i < need; i++)
             {
                 char c = hex[i];
-                state_.msgPixels[i] = uint8_t(c >= '0' && c <= '9'   ? c - '0'
+                state.msgPixels[i] = uint8_t(c >= '0' && c <= '9'   ? c - '0'
                                               : c >= 'a' && c <= 'f' ? c - 'a' + 10
                                                                      : c - 'A' + 10);
             }
             std::string f = param(params, "f");
             if (f.size() == 6)
-                state_.msgBackground = uint32_t(std::strtoul(f.c_str(), nullptr, 16));
-            if (state_.screen.load() != 49)
+                state.msgBackground = uint32_t(std::strtoul(f.c_str(), nullptr, 16));
+            if (state.screen.load() != 49)
             {
-                state_.msgPrevScreen = state_.screen.load();
-                state_.msgPrevAuto = state_.autoMode.load();
+                state.msgPrevScreen = state.screen.load();
+                state.msgPrevAuto = state.autoMode.load();
             }
-            state_.msgHay = true;
-            state_.autoMode = false;
-            state_.screen = 49; // Mensaje, Tras El Gracias
-            state_.log("M8AX - Mensaje Dibujado Recibido Desde La Web");
+            state.msgHay = true;
+            state.autoMode = false;
+            state.screen = 49; // Mensaje, Tras El Gracias
+            state.log("M8AX - Mensaje Dibujado Recibido Desde La Web");
             return text(200, "OK");
         }
         if (path == "/consola")
@@ -799,21 +1320,40 @@ namespace m8ax
         if (path == "/c")
         {
             uint64_t desde = std::strtoull(param(params, "d").c_str(), nullptr, 10);
-            std::lock_guard<std::mutex> lk(state_.consoleMutex);
-            uint64_t total = state_.consolePos;
-            uint64_t base = total - state_.consoleLog.size();
+            std::lock_guard<std::mutex> lk(state.consoleMutex);
+            uint64_t total = state.consolePos;
+            uint64_t base = total - state.consoleLog.size();
             std::string out;
             if (desde < total)
-                out = state_.consoleLog.substr(size_t(std::max<uint64_t>(desde, base) - base));
+                out = state.consoleLog.substr(size_t(std::max<uint64_t>(desde, base) - base));
             return send(200, "text/plain; charset=utf-8", out,
                         "X-Pos: " + std::to_string(total) + "\r\n");
         }
         if (path == "/f")
         {
             std::string rel = param(params, "p");
-            std::string data;
-            if (!sd_.readFile(rel, data))
+            // Miro el tamano antes de cargarlo entero en memoria, que
+            // un log gigante me tumbaba la web y de paso el minero.
+            std::error_code ec;
+            std::string resuelta = sd.resolve(rel);
+            uint64_t tam = resuelta.empty()
+                               ? 0
+                               : std::filesystem::file_size(
+                                     std::filesystem::u8path(resuelta), ec);
+            if (ec || resuelta.empty() ||
+                !std::filesystem::is_regular_file(
+                    std::filesystem::u8path(resuelta), ec))
                 return text(404, "No Existe");
+            if (tam > uint64_t(50) * 1024 * 1024)
+                return text(413, "Fichero Demasiado Grande ( Max 50 MB )");
+            Reserva reservaFichero(e, int64_t(tam));
+            if (!reservaFichero.ok)
+                return text(503, "Servidor Web Ocupado, Intentalo Otra Vez");
+            std::string data;
+            if (!sd.readFile(rel, data))
+                return text(404, "No Existe");
+            if (data.size() > size_t(50) * 1024 * 1024)
+                return text(413, "Fichero Demasiado Grande ( Max 50 MB )");
             std::string name = rel.substr(rel.find_last_of("/\\") + 1);
             if (hasParam(params, "dl"))
                 return send(200, "application/octet-stream", data,
@@ -823,8 +1363,8 @@ namespace m8ax
         if (path == "/x" && method == "POST")
         {
             std::string rel = param(params, "p");
-            bool ok = sd_.removePath(rel);
-            state_.log("M8AX - Web: Borrar De La SdCard " + rel + (ok ? " OK" : " Fallo"));
+            bool ok = sd.removePath(rel);
+            state.log("M8AX - Web: Borrar De La SdCard " + rel + (ok ? " OK" : " Fallo"));
             return text(ok ? 200 : 404, ok ? "Borrado De La SdCard: " + rel
                                            : "No Se Pudo Borrar: " + rel);
         }
@@ -888,12 +1428,12 @@ namespace m8ax
             // Todo Sube A Uploads, Estes Donde Estes En El Gestor, Sin Mezclarse
             // Con Los Logs.
             std::string rel = "Uploads/" + name;
-            if (!sd_.writeFile(rel, data))
+            if (!sd.writeFile(rel, data))
             {
-                state_.log("M8AX - Web: Subida A La SdCard Fallo " + rel);
+                state.log("M8AX - Web: Subida A La SdCard Fallo " + rel);
                 return text(500, "No Se Pudo Guardar En La SdCard: " + rel);
             }
-            state_.log("M8AX - Web: Subido A La SdCard " + rel + " (" +
+            state.log("M8AX - Web: Subido A La SdCard " + rel + " (" +
                        std::to_string(data.size()) + " Bytes)");
             return text(200, "Subido A La SdCard: " + rel + " (" +
                                  tamTexto(data.size()) + ", " +
@@ -936,7 +1476,7 @@ namespace m8ax
         for (int i = 0; i < SCREEN_COUNT; i++)
         {
             snprintf(b, sizeof b, "<option value=%d%s>%02d - %s</option>", i,
-                     i == state_.screen.load() ? " selected" : "", i + 1, screenName(i));
+                     i == state.screen.load() ? " selected" : "", i + 1, screenName(i));
             h += b;
         }
         // El Selector En Su Linea Y Modo Auto Con Los Demas Botones.
@@ -947,7 +1487,7 @@ namespace m8ax
              "<button class=b onclick=\"pulsa('/n')\">Noche</button>"
              "<a class=b href=/consola target=_blank>Ver Consola</a><br>"
              "Brillo <input type=range min=10 max=255 value=" +
-             std::to_string(state_.brightness.load()) +
+             std::to_string(state.brightness.load()) +
              " oninput=\"pulsa('/b','v='+this.value)\"><br>Horario De Minar "
              "<select id=horarioSel onchange=\"pulsa('/horario','v='+this.value)\">";
         {
@@ -957,13 +1497,13 @@ namespace m8ax
             for (int v = 1; v <= 3; v++)
             {
                 snprintf(b, sizeof b, "<option value=%d%s>%s</option>", v,
-                         v == state_.horario.load() ? " selected" : "",
+                         v == state.horario.load() ? " selected" : "",
                          HORARIO_OPC[v]);
                 h += b;
             }
         }
         h += "</select></div>";
-        bool botOk = !cfg_.telegramToken.empty() && !cfg_.telegramChatId.empty();
+        bool botOk = !cfg.telegramToken.empty() && !cfg.telegramChatId.empty();
         h += "<div class=m>Enviar A Telegram / SdCard Cada<br>";
         h += botOk ? "Telegram: Configurado" : "Telegram: No Configurado ( Solo SdCard )";
         h += "<br><select onchange=\"pulsa('/t','v='+this.value)\">";
@@ -971,7 +1511,7 @@ namespace m8ax
         for (int m : TG_MINUTOS)
         {
             snprintf(b, sizeof b, "<option value=%d%s>%s</option>", m,
-                     m == state_.telegramMinutes.load() ? " selected" : "",
+                     m == state.telegramMinutes.load() ? " selected" : "",
                      telegramMinutesText(m).c_str());
             h += b;
         }
@@ -1021,7 +1561,7 @@ namespace m8ax
              ".textContent='Sin Respuesta Del Minero'})}"
              "setInterval(refrescaEstado,2000)</script>";
         h += "<div class=m><b>SdCard ( M8AX-NerdMiner/-M8AX-NerdMinerV2-PG-M8AX-Logs )</b> - " +
-             htmlEsc(sdTexto(sd_.espacioTexto())) + "<br>Carpeta: /" +
+             htmlEsc(sdTexto(sd.espacioTexto())) + "<br>Carpeta: /" +
              htmlEsc(dir) + "<table>";
         if (!dir.empty())
         {
@@ -1031,7 +1571,7 @@ namespace m8ax
             h += "<tr><td><a href='/?d=" + urlEncode(up) + "'>..</a></td></tr>";
         }
         std::vector<SdCard::Entry> entries;
-        if (sd_.list(dir, entries))
+        if (sd.list(dir, entries))
         {
             std::sort(entries.begin(), entries.end(),
                       [](const SdCard::Entry &a, const SdCard::Entry &c)

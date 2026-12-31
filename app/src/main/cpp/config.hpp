@@ -5,6 +5,9 @@
 #include <sstream>
 #include <algorithm>
 #include <cctype>
+#include <cerrno>
+#include <cstdio>
+#include <sys/stat.h>
 #include <vector>
 
 namespace m8ax
@@ -22,7 +25,7 @@ namespace m8ax
         // Nucleos. Positivo = Ese Numero Exacto.
         int threads = 0;
         std::string engine = "auto"; // Motor SHA: auto/escalar/sse2/avx2/shani
-        bool sound = true;
+        bool sound = false; // Yo en Android lo dejo sin pitidos; con sonido = 1 en config.ini suena
         bool autoScreen = false;
         // Mi Horario De Minar Al Arrancar: 1 = Todo El Tiempo, 2 = De
         // Dia De 8h A 20h, 3 = De Noche De 20h A 8h. Otro Numero = 1.
@@ -105,7 +108,11 @@ namespace m8ax
         std::ifstream f(path);
         if (!f)
         {
-            writeDefaultConfig(path);
+            // Solo creo el de ejemplo si no hay fichero. Si el tuyo
+            // existe y no lo puedo leer, no te lo piso con el mio.
+            struct stat st {};
+            if (::stat(path.c_str(), &st) != 0 && errno == ENOENT)
+                writeDefaultConfig(path);
             return c;
         }
         std::string line;
@@ -284,11 +291,26 @@ namespace m8ax
                 lineas.push_back(nueva);
         }
 
-        std::ofstream out(path, std::ios::binary | std::ios::trunc);
+        // Escribo al lado y renombro encima: si se va la luz a
+        // medias, tu config.ini sigue entero y no a medio escribir.
+        std::string tmp = path + ".tmp";
+        std::ofstream out(tmp, std::ios::binary | std::ios::trunc);
         if (!out)
             return false;
         for (const std::string &l : lineas)
             out << l;
-        return bool(out);
+        out.flush();
+        if (!out)
+        {
+            out.close();
+            std::remove(tmp.c_str());
+            return false;
+        }
+        out.close();
+        if (std::rename(tmp.c_str(), path.c_str()) == 0)
+            return true;
+        // En Windows no me deja renombrar encima de uno que existe.
+        std::remove(path.c_str());
+        return std::rename(tmp.c_str(), path.c_str()) == 0;
     }
 }

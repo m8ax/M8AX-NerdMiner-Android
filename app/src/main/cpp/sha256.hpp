@@ -190,4 +190,60 @@ namespace m8ax
             top = (top << 8) | hash[31 - i];
         return top;
     }
+
+    // Bloque De Verdad O No: Comparo El Hash Entero Contra El Target
+    // Que Sale Del nbits Del Job, Byte A Byte Y Sin Flotantes. El Hash
+    // Va Al Reves ( Hash[31] Es El Byte Alto, Como En hashDifficulty )
+    // Y El Target Lo Monto En Ese Mismo Orden. nbits Roto ( Signo,
+    // Mantisa Cero O Target Que Se Sale De 256 Bits ) No Es Bloque.
+    static inline bool hashMeetsNbits(const uint8_t hash[32], uint32_t nbits)
+    {
+        uint32_t exponent = nbits >> 24;
+        uint32_t mantissa = nbits & 0x007fffffu;
+        if (mantissa == 0 || (nbits & 0x00800000u) != 0)
+            return false;
+        if (exponent > 34 || (exponent == 34 && mantissa > 0xffu) ||
+            (exponent == 33 && mantissa > 0xffffu))
+            return false;
+        uint8_t target[32] = {0};
+        if (exponent >= 3)
+        {
+            // Target = Mantisa << ( 8 * ( Exponente - 3 ) )
+            int shiftBytes = int(exponent) - 3;
+            for (int i = 0; i < 3; i++)
+            {
+                int pos = shiftBytes + i;
+                if (pos < 32)
+                    target[pos] = uint8_t(mantissa >> (8 * i));
+            }
+        }
+        else
+        {
+            uint32_t value = mantissa >> (8 * (3 - exponent));
+            for (int i = 0; i < 3; i++)
+                target[i] = uint8_t(value >> (8 * i));
+        }
+        for (int i = 31; i >= 0; i--)
+        {
+            if (hash[i] != target[i])
+                return hash[i] < target[i];
+        }
+        return true; // Justo En El Target Tambien Vale
+    }
+
+    // La Dificultad De Red Que Dice El nbits, Solo Para No Dejarme Un
+    // Bloque Fuera Del Escaneo Si La Pool Pide Mas Que La Red. La
+    // Decision De Bloque Es La De Arriba, Exacta. 0 Si El nbits No Vale.
+    static inline long double nbitsDifficulty(uint32_t nbits)
+    {
+        uint32_t exponent = nbits >> 24;
+        uint32_t mantissa = nbits & 0x007fffffu;
+        if (mantissa == 0 || (nbits & 0x00800000u) != 0 || exponent > 34)
+            return 0;
+        long double diff = (long double)0xffffu / (long double)mantissa;
+        diff = ldexpl(diff, 8 * (29 - int(exponent)));
+        if (!(diff > 0) || diff > 1e30L)
+            return 1e30L;
+        return diff;
+    }
 }

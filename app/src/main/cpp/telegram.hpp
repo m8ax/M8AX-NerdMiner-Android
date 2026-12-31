@@ -24,7 +24,8 @@ namespace m8ax
         // Sin Temperatura De CPU: No Tengo Sensor Fiable Y No Me Lo Invento.
         std::string sdSpaceText;
         uint64_t templates = 0;
-        uint64_t sharesSent = 0, sharesRejected = 0;
+        // Mis Tres Contadores, Como En Mi Firmware
+        uint64_t shares32bit = 0, sharesSent = 0, sharesRejected = 0;
         std::string bestDiffText = "0";
         double totalKHashes = 0;
         std::string pool;

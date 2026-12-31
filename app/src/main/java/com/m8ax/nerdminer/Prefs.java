@@ -7,15 +7,27 @@ import android.content.pm.PackageManager;
 import android.os.Build;
 import android.os.Environment;
 import java.io.BufferedReader;
+import java.io.ByteArrayOutputStream;
 import java.io.File;
 import java.io.FileInputStream;
 import java.io.FileOutputStream;
 import java.io.FileReader;
-import java.io.FileWriter;
 import java.io.InputStream;
 import java.io.OutputStream;
+import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
+import java.util.ArrayList;
+import java.util.HashSet;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Locale;
+import java.util.Map;
+import java.util.Set;
 
 public class Prefs {
+    // Importar Y Escribir El config.ini A La Vez Desde La App Y El
+    // Servicio Es Como Se Pisa Uno A Otro: De Uno En Uno.
+    private static final Object CONFIG_LOCK = new Object();
     public static SharedPreferences sp(Context c) {
         return c.getSharedPreferences("m8ax", Context.MODE_PRIVATE);
     }
@@ -178,105 +190,197 @@ public class Prefs {
 
     // Si Editas El config.ini A Mano En La SdCard, Manda El Fichero:
     // Lo Importo A La Config De La App Y No Te Lo Piso Al Arrancar.
+    // Miro El Contenido, No Solo La Fecha: Un Fichero Copiado Con
+    // Fecha Vieja, O Editado Sin Cambiar El Tamano, Tambien Entra.
+    // Y El Que Yo Mismo Acabo De Escribir No Se Reimporta, Que Eso
+    // Pisaba Lo Que Acabas De Guardar En La App.
     private static void importaConfigSiEditado(Context c, File dir) {
+        synchronized (CONFIG_LOCK) {
         try {
             File f = new File(dir, "config.ini");
             if (!f.isFile()) return;
             SharedPreferences p = sp(c);
-            long visto = p.getLong("configVisto", 0);
-            // Sin Wallet En Preferencias Importo Aunque El Fichero
-            // Sea Viejo: Es Lo Que Pasa Al Borrar Los Datos De La
-            // App, Que El config.ini De La SdCard Es De Antes. Y Si
-            // El Fichero Es De Otra Carpeta Que El Ultimo Visto
-            // Tambien, Que Al Dar El Permiso Manda El De La SdCard.
-            boolean otraCarpeta = !f.getAbsolutePath().equals(
+            // Guardado En Config Aun Sin Escribir Al Fichero: Manda
+            // Lo De La App Hasta Que El Servicio Lo Escriba.
+            if (bol(p, "configDesdeUi", false)) return;
+            byte[] bytes = leeBytes(f);
+            if (bytes == null) return;
+            String hash = hashHex(bytes);
+            boolean mismaRuta = f.getAbsolutePath().equals(
                     txt(p, "configRuta", ""));
-            if (f.lastModified() <= visto && !otraCarpeta
-                    && !wallet(c).isEmpty()) return;
+            if (mismaRuta && hash.equals(txt(p, "configHash", "")))
+                return;
             SharedPreferences.Editor e = p.edit();
-            try (BufferedReader r = new BufferedReader(new FileReader(f))) {
-                String linea;
-                while ((linea = r.readLine()) != null) {
-                    // BOM Del Bloc De Notas De Windows Al Principio,
-                    // Como En Mi Codigo Nativo: Sin Quitarlo La
-                    // Primera Clave No Casaba.
-                    if (linea.startsWith("\uFEFF"))
-                        linea = linea.substring(1);
-                    String limpia = linea.trim();
-                    if (limpia.isEmpty() || limpia.startsWith(";")
-                            || limpia.startsWith("#")
-                            || limpia.startsWith("[")) continue;
-                    int eq = linea.indexOf('=');
-                    if (eq < 0) continue;
-                    String k = linea.substring(0, eq).trim()
-                            .toLowerCase(java.util.Locale.ROOT);
-                    String v = linea.substring(eq + 1);
-                    // Comentario Solo Si El ; O El # Va Tras Un
-                    // Espacio, Igual Que En Mi Codigo Nativo.
-                    for (int i = 1; i < v.length(); i++) {
-                        char ch = v.charAt(i);
-                        if ((ch == ';' || ch == '#')
-                                && (v.charAt(i - 1) == ' '
-                                    || v.charAt(i - 1) == '\t')) {
-                            v = v.substring(0, i);
-                            break;
-                        }
+            // Lo Que No Este En El Fichero Vuelve A Su Valor De
+            // Siempre, Igual Que Cuando Lo Lee El Nativo: Si Borras
+            // Una Linea A Mano, No Resucita Al Guardar Desde La App.
+            // El Sonido De Siempre En Android Es 0, Como Pone El
+            // config.ini Que Genera El Nativo.
+            e.putString("pool", "solobtc.nmminer.com");
+            e.putInt("port", 3333);
+            e.putString("wallet", "");
+            e.putString("worker", "M8AX-Android");
+            e.putString("password", "x");
+            e.putInt("threads", 0);
+            e.putString("motor", "auto");
+            e.putBoolean("sonido", false);
+            e.putBoolean("autoScreen", false);
+            e.putInt("horario", 1);
+            e.putInt("tempParar", 50);
+            e.putString("tgToken", "");
+            e.putString("tgChat", "");
+            e.putInt("tgMinutes", 120);
+            e.putInt("webPort", 8080);
+            e.putString("webUser", "");
+            e.putString("webPass", "");
+            e.putString("latitud", "");
+            e.putString("longitud", "");
+            e.putString("ciudad", "");
+            String texto = new String(bytes, StandardCharsets.UTF_8);
+            for (String linea : texto.split("\n", -1)) {
+                // BOM Del Bloc De Notas De Windows Al Principio,
+                // Como En Mi Codigo Nativo: Sin Quitarlo La
+                // Primera Clave No Casaba.
+                if (linea.startsWith("\uFEFF"))
+                    linea = linea.substring(1);
+                if (linea.endsWith("\r"))
+                    linea = linea.substring(0, linea.length() - 1);
+                String limpia = linea.trim();
+                if (limpia.isEmpty() || limpia.startsWith(";")
+                        || limpia.startsWith("#")
+                        || limpia.startsWith("[")) continue;
+                int eq = linea.indexOf('=');
+                if (eq < 0) continue;
+                String k = linea.substring(0, eq).trim()
+                        .toLowerCase(Locale.ROOT);
+                String v = valorSinComentario(linea.substring(eq + 1));
+                switch (k) {
+                    case "pool": e.putString("pool", v); break;
+                    case "puerto":
+                    case "port": {
+                        int puerto = enteroNativo(v);
+                        e.putInt("port", puerto <= 0 || puerto > 65535
+                                ? 3333 : puerto);
+                        break;
                     }
-                    v = v.trim();
-                    switch (k) {
-                        case "pool": e.putString("pool", v); break;
-                        case "puerto":
-                        case "port":
-                            e.putInt("port", entero(v, 3333)); break;
-                        case "wallet":
-                            e.putString("wallet",
-                                    v.contains("EJEMPLO") ? "" : v);
-                            break;
-                        case "worker":
-                            e.putString("worker",
-                                    v.isEmpty() ? "M8AX-Android" : v);
-                            break;
-                        case "threads":
-                        case "hilos":
-                            e.putInt("threads", entero(v, 0)); break;
-                        case "pantalla_automatica":
-                            e.putBoolean("autoScreen", entero(v, 0) != 0); break;
-                        case "horario":
-                            e.putInt("horario",
-                                    Math.max(1, Math.min(3, entero(v, 1)))); break;
-                        case "token": e.putString("tgToken", v); break;
-                        case "chat_id": e.putString("tgChat", v); break;
-                        case "cada_minutos":
-                            e.putInt("tgMinutes",
-                                    Math.max(5, Math.min(1440, entero(v, 120))));
-                            break;
-                        case "sonido":
-                        case "sound":
-                            e.putBoolean("sonido", entero(v, 1) != 0); break;
-                        case "puerto_web":
-                        case "web_port":
-                        case "webport":
-                            e.putInt("webPort", entero(v, 8080)); break;
-                        case "usuario_web":
-                            e.putString("webUser", v); break;
-                        case "clave_web":
-                            e.putString("webPass", v); break;
-                        case "parar_temperatura_bateria": {
-                            int tp = entero(v, 50);
-                            e.putInt("tempParar", tp == 0 ? 0
-                                    : Math.max(46, Math.min(90, tp)));
-                            break;
-                        }
-                        default: break;
+                    case "wallet":
+                        e.putString("wallet",
+                                v.contains("EJEMPLO") ? "" : v);
+                        break;
+                    case "worker":
+                        e.putString("worker",
+                                v.isEmpty() ? "M8AX-Android" : v);
+                        break;
+                    // password, motor Y Ciudad No Se Tocan Desde
+                    // Config, Pero Los Guardo Igual: Si Un Dia Se
+                    // Pierde El Fichero, Al Regenerarlo Siguen Ahi.
+                    case "password": e.putString("password", v); break;
+                    case "motor":
+                    case "engine": e.putString("motor", v); break;
+                    case "latitud":
+                    case "lat": e.putString("latitud", v); break;
+                    case "longitud":
+                    case "lon": e.putString("longitud", v); break;
+                    case "ciudad": e.putString("ciudad", v); break;
+                    case "threads":
+                    case "hilos":
+                        e.putInt("threads", enteroNativo(v)); break;
+                    case "pantalla_automatica":
+                        e.putBoolean("autoScreen",
+                                enteroNativo(v) != 0); break;
+                    case "horario": {
+                        int h = enteroNativo(v);
+                        e.putInt("horario", h == 2 || h == 3 ? h : 1);
+                        break;
                     }
+                    case "token": e.putString("tgToken", v); break;
+                    case "chat_id": e.putString("tgChat", v); break;
+                    case "cada_minutos":
+                        e.putInt("tgMinutes", Math.max(5,
+                                Math.min(1440, enteroNativo(v))));
+                        break;
+                    case "sonido":
+                    case "sound":
+                        e.putBoolean("sonido", enteroNativo(v) != 0);
+                        break;
+                    case "puerto_web":
+                    case "web_port":
+                    case "puerto web":
+                    case "webport": {
+                        int wp = enteroNativo(v);
+                        e.putInt("webPort",
+                                wp < 0 || wp > 65535 ? 8080 : wp);
+                        break;
+                    }
+                    case "usuario_web":
+                        e.putString("webUser", v); break;
+                    case "clave_web":
+                        e.putString("webPass", v); break;
+                    case "parar_temperatura_bateria": {
+                        int tp = entero(v, 50);
+                        e.putInt("tempParar", tp == 0 ? 0
+                                : Math.max(46, Math.min(90, tp)));
+                        break;
+                    }
+                    default: break;
                 }
             }
             e.putLong("configVisto", f.lastModified());
+            e.putLong("configSize", bytes.length);
             e.putString("configRuta", f.getAbsolutePath());
+            e.putString("configHash", hash);
             // Grabado Del Todo Antes De Decidir El Arranque, Que Si
             // El Proceso Muere Justo Ahi No Se Pierda La Importacion.
             e.commit();
         } catch (Throwable ignored) {}
+        }
+    }
+    // Comentario Solo Si El ; O El # Va Tras Un Espacio, Igual Que
+    // En Mi Codigo Nativo: Dentro De Un Token No Es Comentario.
+    private static String valorSinComentario(String v) {
+        for (int i = 1; i < v.length(); i++) {
+            char ch = v.charAt(i);
+            if ((ch == ';' || ch == '#')
+                    && (v.charAt(i - 1) == ' ' || v.charAt(i - 1) == '\t'))
+                return v.substring(0, i).trim();
+        }
+        return v.trim();
+    }
+    // Como El atoi Del Nativo: Lee El Numero Del Principio Y Si No
+    // Hay Numero Vale 0, No El Valor De Siempre De Cada Clave.
+    private static int enteroNativo(String v) {
+        try {
+            String t = v.trim();
+            int i = 0;
+            if (i < t.length() && (t.charAt(i) == '-' || t.charAt(i) == '+'))
+                i++;
+            int desde = i;
+            while (i < t.length() && Character.isDigit(t.charAt(i))) i++;
+            if (i == desde) return 0;
+            return Integer.parseInt(t.substring(0, i));
+        } catch (Throwable t) { return 0; }
+    }
+    private static byte[] leeBytes(File f) {
+        try (InputStream in = new FileInputStream(f)) {
+            ByteArrayOutputStream out = new ByteArrayOutputStream();
+            byte[] buf = new byte[16384];
+            int n;
+            while ((n = in.read(buf)) > 0) {
+                out.write(buf, 0, n);
+                // Un config.ini De Verdad No Pesa Esto: Si Pesa Mas
+                // No Es Mi Fichero Y No Lo Toco A Ciegas.
+                if (out.size() > 2 * 1024 * 1024) return null;
+            }
+            return out.toByteArray();
+        } catch (Throwable t) { return null; }
+    }
+    private static String hashHex(byte[] bytes) {
+        try {
+            byte[] h = MessageDigest.getInstance("SHA-256").digest(bytes);
+            StringBuilder sb = new StringBuilder();
+            for (byte b : h) sb.append(String.format("%02x", b & 0xFF));
+            return sb.toString();
+        } catch (Throwable t) { return ""; }
     }
     private static int entero(String v, int def) {
         try { return Integer.parseInt(v.trim()); }
@@ -285,40 +389,319 @@ public class Prefs {
 
     // El config.ini De Siempre, En SdCard/M8AX-NerdMiner. El Nativo
     // Lo Lee Tal Cual. Solo Lo Reescribo Al Guardar En Config O Si
-    // No Existe: Editado A Mano, Manda El Fichero.
-    public static void writeConfig(Context c) { writeConfig(c, false); }
-    public static void writeConfig(Context c, boolean forzar) {
-        File dir = preparaCarpeta(c);
-        if (dir == null) return;
-        if (!forzar) importaConfigSiEditado(c, dir);
-        File destino = new File(dir, "config.ini");
-        if (!forzar && destino.isFile()) return;
+    // No Existe: Editado A Mano, Manda El Fichero. Y Al Reescribir
+    // Solo Toco Las Claves De Config: Tu password, Tu motor, Tu
+    // Latitud, Tu Longitud, Tu Ciudad, Tus Comentarios Y Cualquier
+    // Clave Que Yo No Conozca Se Quedan Como Estaban.
+    public static boolean writeConfig(Context c) {
+        return writeConfig(c, false);
+    }
+    public static boolean writeConfig(Context c, boolean forzar) {
+        synchronized (CONFIG_LOCK) {
+        try {
+            File dir = preparaCarpeta(c);
+            if (dir == null) return false;
+            File destino = new File(dir, "config.ini");
+            if (!forzar) {
+                importaConfigSiEditado(c, dir);
+                if (destino.isFile()) return true;
+            }
+            String nuevo;
+            if (destino.isFile()) {
+                byte[] bytes = leeBytes(destino);
+                // Si No Lo Puedo Leer Entero No Lo Piso A Ciegas,
+                // Que Ahi Puede Estar Tu Configuracion A Mano.
+                if (bytes == null) return false;
+                nuevo = bytes.length == 0 ? plantillaConfig(c)
+                        : reescribeConservando(
+                                new String(bytes, StandardCharsets.UTF_8),
+                                valoresApp(c));
+            } else {
+                nuevo = plantillaConfig(c);
+            }
+            byte[] salida = nuevo.getBytes(StandardCharsets.UTF_8);
+            if (!escribeAtomico(destino, salida)) return false;
+            // Apunto Lo Que Acabo De Escribir Para No Reimportarlo
+            // Y Pisar Con El Fichero Viejo Lo Guardado En La App.
+            sp(c).edit().putLong("configVisto", destino.lastModified())
+                    .putLong("configSize", salida.length)
+                    .putString("configRuta", destino.getAbsolutePath())
+                    .putString("configHash", hashHex(salida))
+                    .commit();
+            return true;
+        } catch (Throwable t) { return false; }
+        }
+    }
+    // Temporal En La Misma Carpeta Y Rename Encima: Si Se Va La
+    // Luz A Mitad De Escribir, El config.ini Viejo Sigue Entero.
+    static boolean escribeAtomico(File destino, byte[] bytes) {
+        File padre = destino.getParentFile();
+        File tmp = new File(padre, ".config.ini.tmp");
+        try {
+            try (FileOutputStream out = new FileOutputStream(tmp)) {
+                out.write(bytes);
+                out.flush();
+                try { out.getFD().sync(); } catch (Throwable ignored) {}
+            }
+            if (tmp.renameTo(destino)) return true;
+            try {
+                java.nio.file.Files.move(tmp.toPath(), destino.toPath(),
+                        java.nio.file.StandardCopyOption.ATOMIC_MOVE,
+                        java.nio.file.StandardCopyOption.REPLACE_EXISTING);
+                return true;
+            } catch (Throwable ignored) {}
+            try { tmp.delete(); } catch (Throwable ignored) {}
+            return false;
+        } catch (Throwable t) {
+            try { tmp.delete(); } catch (Throwable ignored) {}
+            return false;
+        }
+    }
+    private static String limpiaValor(String v) {
+        if (v == null) return "";
+        return v.replace('\r', ' ').replace('\n', ' ').trim();
+    }
+    // Solo Las Claves Que Se Tocan Desde Config, Con El Nombre Que
+    // Llevan En El Fichero. Todo Lo Demas Ni Se Mira.
+    private static Map<String, String> valoresApp(Context c) {
         SharedPreferences p = sp(c);
-        String wallet = txt(p, "wallet", "");
-        if (wallet.isEmpty()) wallet = "bc1qEJEMPLO_CAMBIA_ESTA_WALLET_EN_CONFIG_INI";
+        String wallet = limpiaValor(txt(p, "wallet", ""));
+        if (wallet.isEmpty())
+            wallet = "bc1qEJEMPLO_CAMBIA_ESTA_WALLET_EN_CONFIG_INI";
+        String worker = limpiaValor(txt(p, "worker", "M8AX-Android"));
+        if (worker.isEmpty()) worker = "M8AX-Android";
+        Map<String, String> m = new LinkedHashMap<>();
+        m.put("pool", limpiaValor(txt(p, "pool", "solobtc.nmminer.com")));
+        m.put("puerto", "" + ent(p, "port", 3333));
+        m.put("wallet", wallet);
+        m.put("worker", worker);
+        m.put("threads", "" + ent(p, "threads", 0));
+        m.put("sonido", bol(p, "sonido", false) ? "1" : "0");
+        m.put("pantalla_automatica",
+                bol(p, "autoScreen", false) ? "1" : "0");
+        m.put("horario", "" + Math.max(1,
+                Math.min(3, ent(p, "horario", 1))));
+        m.put("parar_temperatura_bateria", "" + tempParar(c));
+        m.put("token", limpiaValor(txt(p, "tgToken", "")));
+        m.put("chat_id", limpiaValor(txt(p, "tgChat", "")));
+        m.put("cada_minutos", "" + Math.max(5,
+                Math.min(1440, ent(p, "tgMinutes", 120))));
+        m.put("puerto_web", "" + ent(p, "webPort", 8080));
+        m.put("usuario_web", limpiaValor(txt(p, "webUser", "")));
+        m.put("clave_web", limpiaValor(txt(p, "webPass", "")));
+        return m;
+    }
+    private static String claveCanonica(String k) {
+        switch (k) {
+            case "pool": return "pool";
+            case "puerto":
+            case "port": return "puerto";
+            case "wallet": return "wallet";
+            case "worker": return "worker";
+            case "threads":
+            case "hilos": return "threads";
+            case "sonido":
+            case "sound": return "sonido";
+            case "pantalla_automatica": return "pantalla_automatica";
+            case "horario": return "horario";
+            case "parar_temperatura_bateria":
+                return "parar_temperatura_bateria";
+            case "token": return "token";
+            case "chat_id": return "chat_id";
+            case "cada_minutos": return "cada_minutos";
+            case "puerto_web":
+            case "web_port":
+            case "puerto web":
+            case "webport": return "puerto_web";
+            case "usuario_web": return "usuario_web";
+            case "clave_web": return "clave_web";
+            default: return null;
+        }
+    }
+    // Cambio El Valor De Mis Claves En Su Linea, Con Su Comentario
+    // De Al Lado Y Su Final De Linea Como Estaban, Y Las Que Falten
+    // Las Anado En Su Seccion. El Resto Del Fichero Ni Lo Toco.
+    static String reescribeConservando(String texto,
+                                       Map<String, String> valores) {
+        List<String> lineas = new ArrayList<>();
+        List<String> finales = new ArrayList<>();
+        for (int i = 0; i < texto.length();) {
+            int fin = texto.indexOf('\n', i);
+            if (fin < 0) {
+                lineas.add(texto.substring(i));
+                finales.add("");
+                break;
+            }
+            String linea = texto.substring(i, fin);
+            if (linea.endsWith("\r")) {
+                lineas.add(linea.substring(0, linea.length() - 1));
+                finales.add("\r\n");
+            } else {
+                lineas.add(linea);
+                finales.add("\n");
+            }
+            i = fin + 1;
+        }
+        String estilo = "\n";
+        for (String f : finales)
+            if (!f.isEmpty()) { estilo = f; break; }
+        Set<String> presentes = new HashSet<>();
+        for (int i = 0; i < lineas.size(); i++) {
+            String linea = lineas.get(i);
+            boolean bom = linea.startsWith("\uFEFF");
+            String sinBom = bom ? linea.substring(1) : linea;
+            String limpia = sinBom.trim();
+            if (limpia.isEmpty() || limpia.startsWith(";")
+                    || limpia.startsWith("#")
+                    || limpia.startsWith("[")) continue;
+            int eq = sinBom.indexOf('=');
+            if (eq < 0) continue;
+            String canonica = claveCanonica(sinBom.substring(0, eq)
+                    .trim().toLowerCase(Locale.ROOT));
+            if (canonica == null || !valores.containsKey(canonica))
+                continue;
+            presentes.add(canonica);
+            int inicio = eq + 1;
+            while (inicio < sinBom.length()
+                    && (sinBom.charAt(inicio) == ' '
+                        || sinBom.charAt(inicio) == '\t'))
+                inicio++;
+            String sufijo = "";
+            for (int j = inicio; j < sinBom.length(); j++) {
+                char ch = sinBom.charAt(j);
+                if ((ch == ';' || ch == '#') && j > 0
+                        && (sinBom.charAt(j - 1) == ' '
+                            || sinBom.charAt(j - 1) == '\t')) {
+                    int desde = j;
+                    while (desde > inicio
+                            && (sinBom.charAt(desde - 1) == ' '
+                                || sinBom.charAt(desde - 1) == '\t'))
+                        desde--;
+                    sufijo = sinBom.substring(desde);
+                    break;
+                }
+            }
+            lineas.set(i, (bom ? "\uFEFF" : "")
+                    + sinBom.substring(0, inicio)
+                    + valores.get(canonica) + sufijo);
+        }
+        String[][] secciones = {
+            {"[minero]", "pool", "puerto", "wallet", "worker",
+             "threads", "sonido", "pantalla_automatica", "horario",
+             "parar_temperatura_bateria"},
+            {"[telegram]", "token", "chat_id", "cada_minutos"},
+            {"[web]", "puerto_web", "usuario_web", "clave_web"},
+        };
+        // Primero Las Secciones Que Ya Estan, De Abajo Arriba Para
+        // Que No Se Me Muevan Los Sitios, Y Luego Las Que Falten
+        // Enteras Al Final Del Fichero.
+        List<Integer> sitios = new ArrayList<>();
+        List<List<String>> bloques = new ArrayList<>();
+        List<String[]> sinSeccion = new ArrayList<>();
+        for (String[] seccion : secciones) {
+            List<String> faltan = new ArrayList<>();
+            for (int i = 1; i < seccion.length; i++)
+                if (!presentes.contains(seccion[i])
+                        && valores.containsKey(seccion[i]))
+                    faltan.add(seccion[i] + " = "
+                            + valores.get(seccion[i]));
+            if (faltan.isEmpty()) continue;
+            int cabecera = -1;
+            for (int i = 0; i < lineas.size(); i++) {
+                String limpia = lineas.get(i).trim()
+                        .toLowerCase(Locale.ROOT);
+                if (limpia.startsWith("\uFEFF"))
+                    limpia = limpia.substring(1);
+                if (limpia.equals(seccion[0])
+                        || limpia.startsWith(seccion[0] + " ")
+                        || limpia.startsWith(seccion[0] + ";")
+                        || limpia.startsWith(seccion[0] + "#")) {
+                    cabecera = i;
+                    break;
+                }
+            }
+            if (cabecera < 0) {
+                sinSeccion.add(new String[]{seccion[0],
+                        String.join("\n", faltan)});
+                continue;
+            }
+            int sitio = lineas.size();
+            for (int i = cabecera + 1; i < lineas.size(); i++) {
+                String limpia = lineas.get(i).trim();
+                if (limpia.startsWith("[") && limpia.contains("]")) {
+                    sitio = i;
+                    break;
+                }
+            }
+            sitios.add(sitio);
+            bloques.add(faltan);
+        }
+        List<Integer> orden = new ArrayList<>();
+        for (int b = 0; b < bloques.size(); b++) orden.add(b);
+        orden.sort((a, b) -> Integer.compare(sitios.get(b), sitios.get(a)));
+        for (int b : orden) {
+            int sitio = sitios.get(b);
+            if (sitio > 0 && finales.get(sitio - 1).isEmpty())
+                finales.set(sitio - 1, estilo);
+            for (int i = bloques.get(b).size() - 1; i >= 0; i--) {
+                lineas.add(sitio, bloques.get(b).get(i));
+                finales.add(sitio, estilo);
+            }
+        }
+        for (String[] bloque : sinSeccion) {
+            if (!lineas.isEmpty()
+                    && finales.get(finales.size() - 1).isEmpty())
+                finales.set(finales.size() - 1, estilo);
+            if (!lineas.isEmpty()
+                    && !lineas.get(lineas.size() - 1).trim().isEmpty()) {
+                lineas.add("");
+                finales.add(estilo);
+            }
+            lineas.add(bloque[0]);
+            finales.add(estilo);
+            for (String linea : bloque[1].split("\n", -1)) {
+                lineas.add(linea);
+                finales.add(estilo);
+            }
+        }
+        StringBuilder sb = new StringBuilder();
+        for (int i = 0; i < lineas.size(); i++)
+            sb.append(lineas.get(i)).append(finales.get(i));
+        return sb.toString();
+    }
+    // El Fichero De Siempre Cuando No Hay Ninguno, Con Lo Que
+    // Hubiera Guardado De Tu password, Tu motor Y Tu Ciudad.
+    private static String plantillaConfig(Context c) {
+        SharedPreferences p = sp(c);
+        String wallet = limpiaValor(txt(p, "wallet", ""));
+        if (wallet.isEmpty())
+            wallet = "bc1qEJEMPLO_CAMBIA_ESTA_WALLET_EN_CONFIG_INI";
+        String worker = limpiaValor(txt(p, "worker", "M8AX-Android"));
+        if (worker.isEmpty()) worker = "M8AX-Android";
         String s = "; M8AX NerdMiner Android - Configuracion\n"
             + "; Todo Se Guarda En SdCard/M8AX-NerdMiner\n"
             + "[minero]\n"
-            + "pool = " + txt(p, "pool", "solobtc.nmminer.com")
+            + "pool = " + limpiaValor(txt(p, "pool", "solobtc.nmminer.com"))
             + "   ; Servidor De La Pool Stratum\n"
             + "puerto = " + ent(p, "port", 3333)
             + "   ; Puerto De La Pool, Por Defecto 3333\n"
             + "wallet = " + wallet
             + "   ; Tu Direccion Bitcoin, Si Dejas La De Ejemplo Minas Para Otro\n"
-            + "worker = " + txt(p, "worker", "M8AX-Android")
+            + "worker = " + worker
             + "   ; Nombre De Este Movil En La Pool Y En Telegram\n"
-            + "password = x\n"
+            + "password = " + limpiaValor(txt(p, "password", "x")) + "\n"
             + "; Hilos: 0 = Automatico, Deja 1 Nucleo Libre Para El Movil.\n"
             + "; -1 = Todos Los Nucleos. Un Numero Positivo = Usa\n"
             + "; Exactamente Esos Hilos, Por Ejemplo 4 = 4 Hilos\n"
             + "; ( Maximo 256 ). Otro Negativo Se Trata Como 0.\n"
             + "threads = " + ent(p, "threads", 0) + "\n"
-            + "motor = auto   ; Auto Elige El Mejor Motor De Tu Movil\n"
-            + "sonido = " + (bol(p, "sonido", true) ? 1 : 0)
+            + "motor = " + limpiaValor(txt(p, "motor", "auto"))
+            + "   ; Auto Elige El Mejor Motor De Tu Movil\n"
+            + "sonido = " + (bol(p, "sonido", false) ? 1 : 0)
             + "                ; Pitidos Hora, Media Y Bloque\n"
             + "pantalla_automatica = " + (bol(p, "autoScreen", false) ? 1 : 0)
             + "   ; 1 = Cambia Solo De Pantalla Cada 60 Segundos\n"
-            + "horario = " + ent(p, "horario", 1)
+            + "horario = " + Math.max(1, Math.min(3, ent(p, "horario", 1)))
             + "               ; 1 = Todo El Tiempo, 2 = Dia 8h-20h, 3 = Noche 20h-8h\n"
             + "; Parar Si La Bateria Pasa De Estos Grados: Minimo 46,\n"
             + "; Recomendado 50, 0 = Nunca Para Por Calor. Si Pones\n"
@@ -329,24 +712,27 @@ public class Prefs {
             + "\n[telegram]\n"
             + "; Opcional: Token De Tu Bot De @BotFather Y Tu Chat Id.\n"
             + "; Sin Los Dos No Manda Nada.\n"
-            + "token = " + txt(p, "tgToken", "") + "\n"
-            + "chat_id = " + txt(p, "tgChat", "") + "\n"
-            + "cada_minutos = " + ent(p, "tgMinutes", 120)
+            + "token = " + limpiaValor(txt(p, "tgToken", "")) + "\n"
+            + "chat_id = " + limpiaValor(txt(p, "tgChat", "")) + "\n"
+            + "cada_minutos = " + Math.max(5,
+                    Math.min(1440, ent(p, "tgMinutes", 120)))
             + "   ; Cada Cuanto Manda El Telegram, De 5 A 1440\n"
             + "\n[web]\n"
             + "puerto_web = " + ent(p, "webPort", 8080)
             + "   ; 8080 Por Defecto, 0 = Sin Servidor Web\n"
-            + "usuario_web = " + txt(p, "webUser", "")
+            + "usuario_web = " + limpiaValor(txt(p, "webUser", ""))
             + "   ; Opcional, Vacio = Sin Clave, Solo Red Local\n"
-            + "clave_web = " + txt(p, "webPass", "") + "\n";
-        try {
-            try (FileWriter w = new FileWriter(destino)) {
-                w.write(s);
-            }
-            p.edit().putLong("configVisto", destino.lastModified())
-                    .putString("configRuta", destino.getAbsolutePath())
-                    .apply();
-        } catch (Throwable ignored) {}
+            + "clave_web = " + limpiaValor(txt(p, "webPass", "")) + "\n";
+        String lat = limpiaValor(txt(p, "latitud", ""));
+        String lon = limpiaValor(txt(p, "longitud", ""));
+        String ciudad = limpiaValor(txt(p, "ciudad", ""));
+        if (!lat.isEmpty() || !lon.isEmpty() || !ciudad.isEmpty()) {
+            s += "\n[lugar]\n";
+            if (!lat.isEmpty()) s += "latitud = " + lat + "\n";
+            if (!lon.isEmpty()) s += "longitud = " + lon + "\n";
+            if (!ciudad.isEmpty()) s += "ciudad = " + ciudad + "\n";
+        }
+        return s;
     }
 
     // Ultimos 4 Hex De La MAC Real Del Movil, Como En El PC Y En Mi

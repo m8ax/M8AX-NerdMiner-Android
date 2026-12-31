@@ -1,6 +1,7 @@
 // M8AX - Minero PC: Stratum V1 Y Los Hilos Que Muelen SHA-256
 #include "miner.hpp"
 #include <algorithm>
+#include <cmath>
 #include <cstdio>
 #include <deque>
 #include <cctype>
@@ -37,6 +38,13 @@ namespace m8ax
     {
         return std::chrono::duration_cast<std::chrono::seconds>(
                    std::chrono::system_clock::now().time_since_epoch())
+            .count();
+    }
+
+    static int64_t steadyMs()
+    {
+        return std::chrono::duration_cast<std::chrono::milliseconds>(
+                   std::chrono::steady_clock::now().time_since_epoch())
             .count();
     }
 
@@ -654,6 +662,15 @@ namespace m8ax
         return line.find("\"result\":true") != std::string::npos ||
                line.find("\"result\": true") != std::string::npos;
     }
+    // Si, Y Sin Error Al Lado. Un Result True Con Error No Es Un Si.
+    static bool responseIsOk(const std::string &line)
+    {
+        JsonVal top;
+        if (parseTopJson(line, top) &&
+            !describePoolError(top.find("error")).empty())
+            return false;
+        return responseResultIsTrue(line);
+    }
 
     bool parseMiningNotify(const std::string &line, NotifyJob &out, std::string &error)
     {
@@ -902,9 +919,15 @@ namespace m8ax
 #ifdef _WIN32
             DWORD timeoutMs = 30000;
             setsockopt((SOCKET)s, SOL_SOCKET, SO_RCVTIMEO, (const char *)&timeoutMs, sizeof timeoutMs);
+            // Enviar Tambien Con Tope: Un send() Colgado En Una Pool
+            // Muerta Me Dejaba Los Shares Y El Cierre Esperando.
+            DWORD sendTimeoutMs = 5000;
+            setsockopt((SOCKET)s, SOL_SOCKET, SO_SNDTIMEO, (const char *)&sendTimeoutMs, sizeof sendTimeoutMs);
 #else
             timeval tv{30, 0};
             setsockopt(int(s), SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
+            timeval sendTv{5, 0};
+            setsockopt(int(s), SOL_SOCKET, SO_SNDTIMEO, &sendTv, sizeof sendTv);
 #endif
 #ifdef _WIN32
             if (connect((SOCKET)s, ai->ai_addr, int(ai->ai_addrlen)) == 0)
@@ -957,7 +980,14 @@ namespace m8ax
 
     void StratumMiner::closeSocket()
     {
-        intptr_t s = sock_.exchange(-1);
+        // Con El Mismo Cerrojo Que sendLine: Si Cierro Y El Sistema
+        // Recicla El Numero De Socket Para Otra Conexion, Ningun
+        // Envio Viejo Puede Salir Por La Conexion Nueva.
+        intptr_t s;
+        {
+            std::lock_guard<std::mutex> lk(sendMutex_);
+            s = sock_.exchange(-1);
+        }
         if (s >= 0)
         {
 #ifdef _WIN32
@@ -986,9 +1016,34 @@ namespace m8ax
 #else
                 int(s),
 #endif
-                data.c_str() + sent, int(data.size() - sent), 0));
-            if (n <= 0)
+                data.c_str() + sent, int(data.size() - sent),
+#ifdef _WIN32
+                0));
+#else
+                MSG_NOSIGNAL)); // Sin Esto Un SIGPIPE Me Mata La App
+#endif
+            if (n < 0)
+            {
+#ifndef _WIN32
+                if (errno == EINTR)
+                    continue;
+#endif
+                // Envio Partido: La Linea Queda A Medias En El Socket
+                // Y La Siguiente Se Pegaria A Ella. Conexion Muerta,
+                // A Reconectar, Y Despierto Al Hilo Que Lee.
+                socketDead_ = true;
+#ifdef _WIN32
+                shutdown((SOCKET)s, SD_BOTH);
+#else
+                shutdown(int(s), SHUT_RDWR);
+#endif
                 return false;
+            }
+            if (n == 0)
+            {
+                socketDead_ = true;
+                return false;
+            }
             sent += size_t(n);
         }
         return true;
@@ -1036,18 +1091,35 @@ namespace m8ax
     // Menos 1 Share Cada 8 s: Diff = Hashrate * 8 / 2^32. 24 MH/s Da
     // 0.0447, 1 MH/s ( Atom ) 0.00186 Y 500 MH/s 0.93. Con La Dificultad
     // Baja De Mi Firmware ( 0.00015 ) Un PC Manda Unos 16 Shares/s Y Hay
-    // Pools ( Bitronics ) Que Asi Te Marcan 0 H/s. Nunca Pido Menos De Lo
-    // Que La Pool Ya Me Ha Puesto, Ni Menos De 0.00015, Ni Mas De 16.
+    // Pools ( Bitronics ) Que Asi Te Marcan 0 H/s. Nunca Pido Menos De
+    // Lo Que La Pool Ya Me Ha Puesto, Ni Menos De 0.00015, Ni Mas De 16.
     double StratumMiner::computeSuggestedDifficulty() const
     {
         double hr = stats_.hashrate.load();
         if (hr <= 0)
             return suggestedDiff_;
+        double pool = stats_.poolDifficulty.load();
+        if (!std::isfinite(pool) || pool <= 0)
+            pool = 0.00015;
         double diff = hr * 8.0 / 4294967296.0;
         diff = std::max(diff, 0.00015);
-        diff = std::max(diff, stats_.poolDifficulty.load());
         diff = std::min(diff, 16.0);
+        diff = std::max(diff, pool);
         return diff;
+    }
+    double StratumMiner::cappedSubmitFloor(double base) const
+    {
+        double floor = submitDiffFloor_.load();
+        double hr = stats_.hashrate.load();
+        if (floor <= base || hr <= 0)
+            return floor;
+        // Con Mi Hashrate, La Dificultad De Un Share Cada 10 Minutos.
+        // Un Suelo Aprendido Por Encima De Eso Me Deja Sin Mandar
+        // Nada Durante Horas Si La Pool Ya Bajo Su Dificultad: Lo
+        // Recorto Hasta Ahi Y Pruebo Como Mucho Un Share Cada 10
+        // Minutos. Si Sigue Sin Querer, Lo Rechaza Y Reaprendo.
+        double cap = std::max(base, hr * 600.0 / 4294967296.0);
+        return std::min(floor, cap);
     }
     double StratumMiner::effectiveSubmitDifficulty() const
     {
@@ -1056,8 +1128,17 @@ namespace m8ax
         // Mandando A 0.0005 Con Pedida 0.032, Casi Todo Salia Rechazado ) Y
         // Lo Que He Aprendido De Rechazos Por Dificultad Baja.
         double d = stats_.poolDifficulty.load();
-        d = std::max(d, stats_.suggestedDifficulty.load());
-        d = std::max(d, submitDiffFloor_.load());
+        if (!poolMandaDificultad_.load())
+            d = std::max(d, stats_.suggestedDifficulty.load());
+        d = std::max(d, cappedSubmitFloor(d));
+        return d > 0 ? d : 0.00015;
+    }
+    double StratumMiner::effectiveSubmitDifficultyFor(const Job &job) const
+    {
+        double d = job.poolDifficulty;
+        if (!poolMandaDificultad_.load())
+            d = std::max(d, stats_.suggestedDifficulty.load());
+        d = std::max(d, cappedSubmitFloor(d));
         return d > 0 ? d : 0.00015;
     }
     void StratumMiner::logDiag(const std::string &msg, bool toConsole)
@@ -1113,16 +1194,30 @@ namespace m8ax
     {
         auto deadline = std::chrono::steady_clock::now() +
                         std::chrono::milliseconds(timeoutMs);
+        // Una Linea De Pool No Pasa De 1 MB Ni De Lejos. Sin Tope, Una
+        // Pool Rota Que Nunca Manda El Salto De Linea Me Llena La
+        // Memoria Hasta Matar La App.
+        const size_t kMaxLine = 1024 * 1024;
         while (running_)
         {
             size_t pos = buffer.find('\n');
             if (pos != std::string::npos)
             {
+                if (pos > kMaxLine)
+                {
+                    socketDead_ = true;
+                    return false;
+                }
                 line = buffer.substr(0, pos);
                 buffer.erase(0, pos + 1);
                 if (!line.empty() && line.back() == '\r')
                     line.pop_back();
                 return true;
+            }
+            if (buffer.size() > kMaxLine)
+            {
+                socketDead_ = true;
+                return false;
             }
             auto now = std::chrono::steady_clock::now();
             if (now >= deadline)
@@ -1146,6 +1241,10 @@ namespace m8ax
 #endif
             if (r < 0)
             {
+#ifndef _WIN32
+                if (errno == EINTR)
+                    continue; // Una Senal No Es Una Pool Muerta
+#endif
                 socketDead_ = true;
                 return false;
             }
@@ -1159,11 +1258,21 @@ namespace m8ax
                 int(sock),
 #endif
                 chunk, sizeof chunk, 0));
-            if (n <= 0)
+            if (n < 0)
+            {
+#ifndef _WIN32
+                if (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK)
+                    continue;
+#endif
+                socketDead_ = true;
+                return false;
+            }
+            if (n == 0)
             {
                 socketDead_ = true;
                 return false;
             }
+            lastRxMs_ = steadyMs();
             buffer.append(chunk, size_t(n));
         }
         return false;
@@ -1182,6 +1291,8 @@ namespace m8ax
                                     std::string &failReason)
     {
         subscribeDone_ = false;
+        poolMandaDificultad_ = false;
+        suggestPendiente_ = false;
         subscribeRejected_ = false;
         subscribeError_.clear();
         awaitingSubscribe_ = true;
@@ -1191,6 +1302,7 @@ namespace m8ax
         {
             std::lock_guard<std::mutex> lk(extranonceMutex_);
             extranonce1Hex_.clear();
+            extranonceGen_++;
         }
         extranonce2Size_ = 4;
         if (!sendLine("{\"id\": 1, \"method\": \"mining.subscribe\", \"params\": [\"" +
@@ -1244,7 +1356,74 @@ namespace m8ax
         return false;
     }
 
+    void StratumMiner::resetSessionState()
+    {
+        // Con submitMutex_ Nadie Manda Un Share A Mitad Del Cambio:
+        // O Salio En Su Sesion O Ya No Sale.
+        std::lock_guard<std::mutex> lkSubmit(submitMutex_);
+        sessionGen_++;
+        authorizedSession_ = 0;
+        authorizeRejectedFinal_ = false;
+        authorizeDeadlineMs_ = 0;
+        subscribeDone_ = false;
+        poolMandaDificultad_ = false;
+        suggestPendiente_ = false;
+        stats_.authorized = false;
+        {
+            std::lock_guard<std::mutex> lk(pendingMutex_);
+            pendingShareIds_.clear();
+        }
+        {
+            std::lock_guard<std::mutex> lk(sentSharesMutex_);
+            sentShares_.clear();
+        }
+        {
+            std::lock_guard<std::mutex> lk(jobMutex_);
+            job_.valid = false;
+            prevJobs_.clear();
+            job_.seq = ++jobSeq_;
+            // Conexion Nueva, Suelo Nuevo: El Aprendido En Otra
+            // Sesion O Pool No Tiene Por Que Valer Aqui.
+            submitDiffFloor_ = 0;
+        }
+    }
+
     void StratumMiner::netLoop()
+    {
+        // Una Excepcion En Red No Me Mata El Minero: Lo Apunto,
+        // Cierro Y Vuelvo A Conectar Como Con Una Caida Normal.
+        while (running_)
+        {
+            try
+            {
+                netLoopInner();
+                break;
+            }
+            catch (...)
+            {
+                try
+                {
+                    logDiag("Error Interno En El Hilo De Red, Reconectando En 5 S");
+                }
+                catch (...)
+                {
+                }
+                stats_.connected = false;
+                try
+                {
+                    resetSessionState();
+                }
+                catch (...)
+                {
+                }
+                closeSocket();
+                for (int i = 0; i < 50 && running_; i++)
+                    std::this_thread::sleep_for(std::chrono::milliseconds(100));
+            }
+        }
+    }
+
+    void StratumMiner::netLoopInner()
     {
 #if defined(__ANDROID__)
         setpriority(PRIO_PROCESS, 0, 5); // Red Y Cuentas, Sin Prisa
@@ -1262,6 +1441,7 @@ namespace m8ax
                 " Worker " + effectiveWorker() + " Motor " + engineName() +
                 " Hilos " + std::to_string(threadCount_) +
                 " Config " + cfg_.path);
+        int authorizeBackoffSec = 5;
         while (running_)
         {
             // Como En Mi Firmware: Primero Subscribe Id=1 Y Espero Su Respuesta,
@@ -1283,7 +1463,6 @@ namespace m8ax
                     break; // Sin TCP No Es Fallo De Nombre, No Reintentar Aqui
                 }
                 stats_.connected = true;
-                stats_.authorized = false;
                 socketDead_ = false;
                 nextId_ = 4;
                 buffer.clear();
@@ -1291,17 +1470,12 @@ namespace m8ax
                     std::lock_guard<std::mutex> lk(stats_.textMutex);
                     stats_.poolInfo = cfg_.pool + ":" + std::to_string(cfg_.port);
                 }
-                {
-                    // Job De La Conexion Anterior, Fuera: No Se Mina Ni Se Envian Shares Con Una Plantilla
-                    // De Otra Sesion Y Otro Extranonce.
-                    std::lock_guard<std::mutex> lk(jobMutex_);
-                    job_.valid = false;
-                    prevJob_.valid = false;
-                    job_.seq = ++jobSeq_;
-                    // Conexion Nueva, Suelo Nuevo: El Aprendido En Otra
-                    // Sesion O Pool No Tiene Por Que Valer Aqui.
-                    submitDiffFloor_ = 0;
-                }
+                // Job, Pendientes Y Duplicados De La Conexion Anterior,
+                // Fuera: No Se Mina Ni Se Envian Shares Con Una
+                // Plantilla De Otra Sesion Y Otro Extranonce.
+                resetSessionState();
+                lastRxMs_ = steadyMs();
+                lastNotifyMs_ = steadyMs();
                 logDiag("TCP Conectado A " + cfg_.pool + ":" +
                         std::to_string(cfg_.port) +
                         " Nombre Del Minero " + ua +
@@ -1314,6 +1488,7 @@ namespace m8ax
                     logDiag("Subscribe Aceptado Con Nombre " + ua);
                     break;
                 }
+                resetSessionState();
                 closeSocket();
                 stats_.connected = false;
                 if (intento + 1 < uas.size() && running_)
@@ -1343,13 +1518,32 @@ namespace m8ax
                 continue;
             }
             // tx_mining_auth Del Firmware: Mismo Orden De Campos, Id=2.
+            // Con Plazo: Si La Pool No Contesta Al Authorize O Lo
+            // Rechaza Del Todo, No Me Quedo Minando Shares Que Van A
+            // Ser Rechazados, Reconecto Con Espera Creciente.
             authorizeId_ = 2;
-            sendLine("{\"params\": [\"" + jsonEscape(userName()) + "\", \"" +
-                     jsonEscape(cfg_.password) +
-                     "\"], \"id\": 2, \"method\": \"mining.authorize\"}");
+            authorizeRejectedFinal_ = false;
+            authorizeDeadlineMs_ = steadyMs() + 15000;
+            bool authorizeSent =
+                sendLine("{\"params\": [\"" + jsonEscape(userName()) + "\", \"" +
+                         jsonEscape(cfg_.password) +
+                         "\"], \"id\": 2, \"method\": \"mining.authorize\"}");
             logDiag("-> mining.authorize id=2 user=" + maskedWallet() +
                     (workerFallback_.load() ? " (Solo Wallet, Fallback)"
                                             : "." + effectiveWorker()));
+            if (!authorizeSent)
+            {
+                logDiag("Authorize No Se Pudo Enviar, Reconectando En " +
+                        std::to_string(authorizeBackoffSec) + " S");
+                stats_.setStatus("Sin Conexion Con La Pool. Reintentando...");
+                resetSessionState();
+                closeSocket();
+                stats_.connected = false;
+                for (int i = 0; i < authorizeBackoffSec * 10 && running_; i++)
+                    std::this_thread::sleep_for(std::chrono::milliseconds(100));
+                authorizeBackoffSec = std::min(60, authorizeBackoffSec * 2);
+                continue;
+            }
             std::this_thread::sleep_for(std::chrono::milliseconds(200));
             // La Primera Dificultad La Pido Segun Mis Hilos, No La Baja De Mi
             // Firmware ( 0.00015 ). En La CYD Eso Va Bien, Pero En Un PC De 8 Hilos
@@ -1359,14 +1553,24 @@ namespace m8ax
             suggestedDiff_ = std::max(0.00015, threadCount_ * 0.004);
             stats_.suggestedDifficulty = suggestedDiff_;
             {
+                // Si La Pool Ya Me Puso Mas Durante El Subscribe, No Le
+                // Pido Menos: Envio Su Dificultad, Que Bajarla No Toca.
+                double envio = std::max(suggestedDiff_,
+                                        stats_.poolDifficulty.load());
+                if (!std::isfinite(envio) || envio <= 0)
+                    envio = suggestedDiff_;
                 char buf[160];
                 snprintf(buf, sizeof buf,
                          "{\"id\":3,\"method\":\"mining.suggest_difficulty\",\"params\":[%.10g]}",
-                         suggestedDiff_);
-                sendLine(buf);
-                logDiag("-> mining.suggest_difficulty id=3 params=[" +
-                        std::to_string(suggestedDiff_) + "] (Inicial, " +
-                        std::to_string(threadCount_) + " Hilos)");
+                         envio);
+                if (!sendLine(buf))
+                    logDiag("Suggest_Difficulty Inicial No Se Pudo Enviar");
+                else
+                    suggestPendiente_ = true;
+                if (suggestPendiente_.load())
+                    logDiag("-> mining.suggest_difficulty id=3 params=[" +
+                            std::to_string(envio) + "] (Inicial, " +
+                            std::to_string(threadCount_) + " Hilos)");
             }
             if (cfg_.walletIsExample())
                 stats_.setStatus("Aviso: Wallet De Ejemplo. Cambiala En config.ini");
@@ -1376,8 +1580,85 @@ namespace m8ax
             auto lastTx = std::chrono::steady_clock::now();
             auto connectedAt = lastTx;
             auto lastSuggestCheck = lastTx;
+            bool authorizeFailed = false;
             while (running_)
             {
+                if (socketDead_)
+                    break;
+                int64_t nowMs = steadyMs();
+                if (authorizedSession_.load() == sessionGen_.load())
+                    authorizeBackoffSec = 5;
+                else if (authorizeRejectedFinal_.load() ||
+                         (authorizeDeadlineMs_.load() > 0 &&
+                          nowMs > authorizeDeadlineMs_.load()))
+                {
+                    logDiag(authorizeRejectedFinal_.load()
+                                ? "Authorize Rechazado Sin Worker Tambien, "
+                                  "Reconectando Con Espera"
+                                : "Authorize Sin Respuesta En 15 S, "
+                                  "Reconectando Con Espera");
+                    stats_.setStatus("Pool No Autoriza. Reintentando...");
+                    authorizeFailed = true;
+                    break;
+                }
+                // Conexion Zombi: El Socket Parece Vivo Pero La Pool
+                // No Manda Nada. Sin Datos En 5 Minutos O Sin Trabajo
+                // Nuevo En 30, Reconecto Y Pido Plantilla Fresca.
+                if (nowMs - lastRxMs_.load() > 300000)
+                {
+                    logDiag("Sin Datos De La Pool En 5 Minutos, Reconectando");
+                    break;
+                }
+                if (nowMs - lastNotifyMs_.load() > 1800000)
+                {
+                    logDiag("Sin Trabajo Nuevo De La Pool En 30 Minutos, "
+                            "Reconectando");
+                    break;
+                }
+                if (authorizedSession_.load() == sessionGen_.load() &&
+                    std::chrono::steady_clock::now() - connectedAt >
+                        std::chrono::seconds(120))
+                {
+                    bool haveJob;
+                    {
+                        std::lock_guard<std::mutex> lk(jobMutex_);
+                        haveJob = job_.valid;
+                    }
+                    if (!haveJob)
+                    {
+                        logDiag("Autorizado Pero Sin Trabajo De La Pool En "
+                                "2 Minutos, Reconectando");
+                        break;
+                    }
+                }
+                // Mi Suelo Aprendido Baja Solo: Tras 5 Minutos Sin
+                // Rechazos Por Dificultad Baja Lo Parto Por La Mitad,
+                // Hasta Llegar A Lo Que Manda La Pool O Lo Que Pido Yo.
+                if (submitDiffFloor_.load() > 0 &&
+                    nowMs - lastLowDiffRejectMs_ > 300000 &&
+                    nowMs - lastFloorDecayMs_ > 300000)
+                {
+                    lastFloorDecayMs_ = nowMs;
+                    double base = stats_.poolDifficulty.load();
+                    if (!poolMandaDificultad_.load())
+                        base = std::max(base,
+                                        stats_.suggestedDifficulty.load());
+                    double floorNow = submitDiffFloor_.load() / 2.0;
+                    if (floorNow <= base)
+                        floorNow = 0;
+                    submitDiffFloor_ = floorNow;
+                    {
+                        std::lock_guard<std::mutex> lk(jobMutex_);
+                        if (job_.valid)
+                        {
+                            job_.difficulty = effectiveSubmitDifficulty();
+                            job_.seq = ++jobSeq_;
+                        }
+                    }
+                    logDiag("Suelo De Envio Bajado A " +
+                            std::to_string(floorNow) +
+                            " Tras 5 Minutos Sin Rechazos Por Dificultad Baja");
+                }
                 // A Los 20 s, Con El Hashrate Ya Estable, Si La Dificultad Que Me Toca
                 // Difiere x1.5 O Mas De La Que Tengo, Mando La Nueva. Asi Un Atom Pide
                 // 0.0019 Y Mi i5 0.045, Sin Inundar La Pool De Shares.
@@ -1405,6 +1686,7 @@ namespace m8ax
                                     " (~1 Share Cada 8 S)");
                             suggestedDiff_ = want;
                             stats_.suggestedDifficulty = want;
+                            suggestPendiente_ = true;
                             {
                                 std::lock_guard<std::mutex> lk(jobMutex_);
                                 if (job_.valid)
@@ -1427,14 +1709,18 @@ namespace m8ax
                         std::chrono::seconds(30))
                     {
                         int id = nextId_++;
+                        double envio = std::max(
+                            suggestedDiff_, stats_.poolDifficulty.load());
+                        if (!std::isfinite(envio) || envio <= 0)
+                            envio = suggestedDiff_;
                         char buf[160];
                         snprintf(buf, sizeof buf,
                                  "{\"id\":%d,\"method\":\"mining.suggest_difficulty\",\"params\":[%.10g]}",
-                                 id, suggestedDiff_);
+                                 id, envio);
                         if (!sendLine(buf))
                             break;
                         logDiag("-> Keepalive suggest_difficulty " +
-                                    std::to_string(suggestedDiff_),
+                                    std::to_string(envio),
                                 false);
                         lastTx = std::chrono::steady_clock::now();
                     }
@@ -1445,18 +1731,21 @@ namespace m8ax
                 }
                 if (!line.empty())
                     handleLine(line);
-                if (buffer.size() > 1024 * 1024)
-                    buffer.clear();
             }
             stats_.connected = false;
-            stats_.authorized = false;
+            resetSessionState();
             closeSocket();
             if (running_)
             {
-                stats_.setStatus("Conexion Perdida. Reintentando En 5 S...");
-                logDiag("Conexion Perdida, Reintentando En 5 S");
-                for (int i = 0; i < 50 && running_; i++)
+                int delaySec = authorizeFailed ? authorizeBackoffSec : 5;
+                stats_.setStatus("Conexion Perdida. Reintentando En " +
+                                 std::to_string(delaySec) + " S...");
+                logDiag("Conexion Perdida, Reintentando En " +
+                        std::to_string(delaySec) + " S");
+                for (int i = 0; i < delaySec * 10 && running_; i++)
                     std::this_thread::sleep_for(std::chrono::milliseconds(100));
+                if (authorizeFailed)
+                    authorizeBackoffSec = std::min(60, authorizeBackoffSec * 2);
             }
         }
     }
@@ -1478,11 +1767,20 @@ namespace m8ax
                 else if (params.arr[0].type == JsonVal::Str)
                     d = std::strtod(params.arr[0].str.c_str(), nullptr);
             }
-            if (d > 0)
+            if (d > 0 && std::isfinite(d))
             {
+                // Si Viene Despues De Mi Suggest, Es Su Respuesta:
+                // Desde Aqui Manda Su Dificultad Y La Sugerida Ya
+                // No Filtra Mis Shares.
+                if (suggestPendiente_.exchange(false))
+                    poolMandaDificultad_ = true;
                 stats_.poolDifficulty = d;
                 logDiag("<- mining.set_difficulty " + std::to_string(d));
                 std::lock_guard<std::mutex> lk(jobMutex_);
+                // La Del Job Tambien: Al Mandar Miro La Suya, Y Si Se
+                // Queda La Vieja Alta El Share No Sale Aunque Ya Mine
+                // A La Nueva.
+                job_.poolDifficulty = d;
                 job_.difficulty = effectiveSubmitDifficulty();
                 // Si El Notify Llego Antes Que La Dificultad, Los Hilos Rehacen El Umbral Ya, Sin Esperar
                 // Al Siguiente Job.
@@ -1505,12 +1803,13 @@ namespace m8ax
             {
                 std::lock_guard<std::mutex> lk(extranonceMutex_);
                 extranonce1Hex_ = params.arr[0].str;
-            }
-            if (params.arr.size() > 1)
-            {
-                long long sz = 0;
-                if (jsonValToInt(params.arr[1], sz) && sz >= 0 && sz <= 16)
-                    extranonce2Size_ = int(sz);
+                if (params.arr.size() > 1)
+                {
+                    long long sz = 0;
+                    if (jsonValToInt(params.arr[1], sz) && sz >= 0 && sz <= 16)
+                        extranonce2Size_ = int(sz);
+                }
+                extranonceGen_++;
             }
             logDiag("<- mining.set_extranonce extranonce1=" + params.arr[0].str +
                     " Extranonce2_Size=" + std::to_string(extranonce2Size_.load()));
@@ -1563,18 +1862,35 @@ namespace m8ax
             job.version = hexToU32(nj.versionHex);
             job.nbits = hexToU32(nj.nbitsHex);
             job.ntime = hexToU32(nj.ntimeHex);
-            job.difficulty = effectiveSubmitDifficulty();
-            job.valid = true;
+            job.session = sessionGen_.load();
+            job.receivedMs = steadyMs();
+            lastNotifyMs_ = job.receivedMs;
             {
                 std::lock_guard<std::mutex> lk(jobMutex_);
+                job.poolDifficulty = stats_.poolDifficulty.load();
+                job.difficulty = effectiveSubmitDifficulty();
+                job.valid = true;
                 job.seq = ++jobSeq_;
                 stats_.templates++;
                 // Con clean_jobs=false La Pool Sigue Aceptando Shares
-                // Del Job Anterior: Me Lo Guardo. Con true, Fuera.
-                if (!nj.cleanJobs && job_.valid && job_.jobId != job.jobId)
-                    prevJob_ = job_;
-                else if (nj.cleanJobs)
-                    prevJob_.valid = false;
+                // De Los Jobs Anteriores: Me Guardo Los Ultimos 8.
+                // Con true, Fuera Todos.
+                if (nj.cleanJobs)
+                {
+                    prevJobs_.clear();
+                }
+                else
+                {
+                    if (job_.valid && job_.jobId != job.jobId)
+                        prevJobs_.push_back(job_);
+                    prevJobs_.erase(
+                        std::remove_if(prevJobs_.begin(), prevJobs_.end(),
+                                       [&](const Job &old)
+                                       { return old.jobId == job.jobId; }),
+                        prevJobs_.end());
+                    while (prevJobs_.size() > 8)
+                        prevJobs_.erase(prevJobs_.begin());
+                }
                 job_ = job;
             }
             {
@@ -1628,6 +1944,11 @@ namespace m8ax
         }
         if (id == 1)
         {
+            if (!awaitingSubscribe_)
+            {
+                logDiag("<- Respuesta id=1 Fuera Del Subscribe, Ignorada");
+                return;
+            }
             // La Respuesta Al Subscribe La Guardo Tal Cual ( Cortada A 500, Sin
             // Wallet Ni Secretos ) Para Que En El Log Se Vea Que Mando La Pool.
             logDiag("<- Subscribe Respuesta Cruda: " + line.substr(0, 500) +
@@ -1645,6 +1966,7 @@ namespace m8ax
             {
                 std::lock_guard<std::mutex> lk(extranonceMutex_);
                 extranonce1Hex_ = sub.extranonce1Hex;
+                extranonceGen_++;
             }
             extranonce2Size_ = sub.extranonce2Size;
             subscribeDone_ = true;
@@ -1671,10 +1993,12 @@ namespace m8ax
         }
         if (id == authorizeId_)
         {
-            bool ok = responseResultIsTrue(line);
+            bool ok = responseIsOk(line);
             if (ok)
             {
                 stats_.authorized = true;
+                authorizedSession_ = sessionGen_.load();
+                authorizeDeadlineMs_ = 0;
                 logDiag("<- Authorize Aceptado Como " +
                         (workerFallback_.load()
                              ? maskedWallet() + " (Solo Wallet)"
@@ -1695,16 +2019,22 @@ namespace m8ax
                         " Rechazado, Reintento Solo Con La Wallet. Respuesta: " +
                         line.substr(0, 200));
                 authorizeId_ = nextId_++;
-                sendLine("{\"params\": [\"" + jsonEscape(cfg_.wallet) + "\", \"" +
-                         jsonEscape(cfg_.password) + "\"], \"id\": " +
-                         std::to_string(authorizeId_) +
-                         ", \"method\": \"mining.authorize\"}");
+                authorizeDeadlineMs_ = steadyMs() + 15000;
+                if (!sendLine("{\"params\": [\"" + jsonEscape(cfg_.wallet) +
+                              "\", \"" + jsonEscape(cfg_.password) +
+                              "\"], \"id\": " +
+                              std::to_string(authorizeId_) +
+                              ", \"method\": \"mining.authorize\"}"))
+                    authorizeRejectedFinal_ = true;
                 logDiag("-> mining.authorize id=" + std::to_string(authorizeId_) +
                         " User=" + maskedWallet() + " (Fallback Sin Worker)");
             }
             else
             {
                 stats_.authorized = false;
+                // Sin Worker Tampoco: El Bucle De Red Corta Y Reconecta
+                // Con Espera, No Sigo Minando A Ciegas.
+                authorizeRejectedFinal_ = true;
                 logDiag("<- Authorize Rechazado Tambien Solo Con Wallet, Respuesta Pool: " +
                         line.substr(0, 200));
                 stats_.setStatus("Pool Rechazo La Autorizacion ( Wallet? ). Revisa config.ini");
@@ -1713,108 +2043,129 @@ namespace m8ax
         }
         if (id == 3)
             return;
+        // Saco El Pendiente Y Suelto El Cerrojo Antes De Procesar:
+        // Con El Cerrojo Puesto Y Pidiendo jobMutex_ Dentro, Un Hilo
+        // Minero Mandando Un Share Me Podia Dejar Bloqueado.
+        PendingShare pending{};
+        bool havePending = false;
         {
             std::lock_guard<std::mutex> lk(pendingMutex_);
             auto it = std::find_if(pendingShareIds_.begin(), pendingShareIds_.end(),
-                                   [&](const std::pair<int, bool> &pr)
-                                   { return pr.first == id; });
+                                   [&](const PendingShare &pr)
+                                   {
+                                       return pr.id == id &&
+                                              pr.session == sessionGen_.load();
+                                   });
             if (it != pendingShareIds_.end())
             {
-                bool is32bit = it->second;
+                pending = *it;
+                havePending = true;
                 pendingShareIds_.erase(it);
-                // A La Consola Como Mucho 1 Share Cada 2 s, Que Al Arrancar Pueden Ser
-                // Unos 16/s. En Mi Log Van Todos, Y Los De 32 Bits Se Cuentan Siempre.
-                static auto lastShareConsole = std::chrono::steady_clock::now() -
-                                               std::chrono::seconds(60);
-                bool shareToConsole =
-                    std::chrono::steady_clock::now() - lastShareConsole >
-                    std::chrono::seconds(2);
-                if (shareToConsole)
-                    lastShareConsole = std::chrono::steady_clock::now();
-                if (responseResultIsTrue(line))
+            }
+        }
+        if (!havePending)
+            return;
+        bool is32bit = pending.is32bit;
+        // A La Consola Como Mucho 1 Share Cada 2 s, Que Al Arrancar Pueden Ser
+        // Unos 16/s. En Mi Log Van Todos, Y Los De 32 Bits Se Cuentan Siempre.
+        static auto lastShareConsole = std::chrono::steady_clock::now() -
+                                       std::chrono::seconds(60);
+        bool shareToConsole =
+            std::chrono::steady_clock::now() - lastShareConsole >
+            std::chrono::seconds(2);
+        if (shareToConsole)
+            lastShareConsole = std::chrono::steady_clock::now();
+        if (responseIsOk(line))
+        {
+            stats_.sharesAccepted++;
+            if (is32bit)
+                stats_.shares32bit++;
+            stats_.lastShareEpoch = nowEpoch();
+            // Si La Pool Acepta Un Share Por Debajo De Mi Suelo
+            // Aprendido, El Suelo Estaba Mal: Lo Bajo A Esa
+            // Dificultad, Que Es Lo Que La Pool Acaba De Demostrar.
+            if (pending.shareDiff > 0 &&
+                submitDiffFloor_.load() > pending.shareDiff)
+            {
+                submitDiffFloor_ = pending.shareDiff;
+                std::lock_guard<std::mutex> lk(jobMutex_);
+                if (job_.valid)
                 {
-                    stats_.sharesAccepted++;
-                    if (is32bit)
-                        stats_.shares32bit++;
-                    stats_.lastShareEpoch = nowEpoch();
-                    logDiag("<- Share Aceptado id=" + std::to_string(id) +
-                                " Aceptados=" + std::to_string(stats_.sharesAccepted.load()) +
-                                " Enviados=" + std::to_string(stats_.sharesSent.load()) +
-                                (is32bit ? " Es 32-Bit, 32-Bit Shares=" +
-                                               std::to_string(stats_.shares32bit.load())
-                                         : " 32-Bit Shares=" +
-                                               std::to_string(stats_.shares32bit.load())),
-                            shareToConsole || is32bit);
+                    job_.difficulty = effectiveSubmitDifficulty();
+                    job_.seq = ++jobSeq_;
                 }
-                else
+            }
+            logDiag("<- Share Aceptado id=" + std::to_string(id) +
+                        " Aceptados=" + std::to_string(stats_.sharesAccepted.load()) +
+                        " Enviados=" + std::to_string(stats_.sharesSent.load()) +
+                        (is32bit ? " Es 32-Bit, 32-Bit Shares=" +
+                                       std::to_string(stats_.shares32bit.load())
+                                 : " 32-Bit Shares=" +
+                                       std::to_string(stats_.shares32bit.load())),
+                    shareToConsole || is32bit);
+        }
+        else
+        {
+            stats_.sharesRejected++;
+            // El Motivo Que Devuelve La Pool, Entero En El Log: Sin El
+            // No Hay Forma De Saber Si Es Dificultad Baja, Job Viejo,
+            // Duplicado O Que. Y Si Es Dificultad Baja, Lo Aprendo: Doblo Mi
+            // Suelo De Envio Para No Seguir Mandando Shares Que La
+            // Pool Va A Tirar. Luego El Suelo Baja Solo Con El Tiempo
+            // Y Tiene Tope Segun Mi Hashrate, Que Antes Se Quedaba
+            // Arriba Para Siempre Y No Mandaba Nada.
+            bool lowDiff = esRechazoDificultadBaja(line);
+            logDiag("<- Share Rechazado id=" + std::to_string(id) +
+                        " Rechazados=" + std::to_string(stats_.sharesRejected.load()) +
+                        " Motivo Pool: " + line.substr(0, 300),
+                    shareToConsole);
+            if (lowDiff)
+            {
+                lastLowDiffRejectMs_ = steadyMs();
+                double floorNow = std::min(
+                    std::max({effectiveSubmitDifficulty() * 2.0,
+                              submitDiffFloor_.load() * 2.0,
+                              pending.shareDiff * 2.0}),
+                    1024.0);
+                submitDiffFloor_ = floorNow;
                 {
-                    stats_.sharesRejected++;
-                    // El Motivo Que Devuelve La Pool, Entero En El Log: Sin El
-                    // No Hay Forma De Saber Si Es Dificultad Baja, Job Viejo,
-                    // Duplicado O Que. Y Si Es Dificultad Baja, Lo Aprendo: Doblo Mi
-                    // Suelo De Envio Para No Seguir Mandando Shares Que La
-                    // Pool Va A Tirar.
-                    bool lowDiff = esRechazoDificultadBaja(line);
-                    logDiag("<- Share Rechazado id=" + std::to_string(id) +
-                                " Rechazados=" + std::to_string(stats_.sharesRejected.load()) +
-                                " Motivo Pool: " + line.substr(0, 300),
-                            shareToConsole);
-                    if (lowDiff)
+                    std::lock_guard<std::mutex> lk(jobMutex_);
+                    if (job_.valid)
                     {
-                        double floorNow = std::min(
-                            std::max(effectiveSubmitDifficulty() * 2.0,
-                                     submitDiffFloor_.load() * 2.0),
-                            1024.0);
-                        submitDiffFloor_ = floorNow;
-                        std::lock_guard<std::mutex> lk2(jobMutex_);
-                        if (job_.valid)
-                        {
-                            job_.difficulty = effectiveSubmitDifficulty();
-                            job_.seq = ++jobSeq_;
-                        }
-                        logDiag("Pool Rechaza Por Dificultad Baja: Suelo De Envio "
-                                "Subido A " +
-                                std::to_string(floorNow) +
-                                " (Pool " + std::to_string(stats_.poolDifficulty.load()) +
-                                ", Sugerida " +
-                                std::to_string(stats_.suggestedDifficulty.load()) + ")");
+                        job_.difficulty = effectiveSubmitDifficulty();
+                        job_.seq = ++jobSeq_;
                     }
                 }
+                logDiag("Pool Rechaza Por Dificultad Baja: Suelo De Envio "
+                        "Subido A " +
+                        std::to_string(floorNow) +
+                        " (Pool " + std::to_string(stats_.poolDifficulty.load()) +
+                        ", Sugerida " +
+                        std::to_string(stats_.suggestedDifficulty.load()) + ")");
             }
         }
     }
 
     void StratumMiner::submitShare(const Job &job, uint32_t extranonce2, uint32_t ntime,
-                                   uint32_t nonce, double shareDiff, bool is32bit)
+                                   uint32_t nonce, double shareDiff, bool is32bit,
+                                   bool isBlock, uint64_t extranonceGen)
     {
-        // Sin Respuesta Al Subscribe Todavia No Tengo Extranonce1. Si Llega Un
-        // Notify Antes, Lo Mino Igual Pero Esos Shares No Los Mando, Que
-        // Saldrian Mal.
-        if (!subscribeDone_.load())
+        // Sin Subscribe No Tengo Extranonce1 Y Sin Authorize La Pool
+        // Me Rechaza Todo: Esos Shares No Salen. Y Los De Una Sesion
+        // Anterior Tampoco, Que Su Extranonce Ya No Es El De Ahora.
+        if (!subscribeDone_.load() ||
+            authorizedSession_.load() != job.session ||
+            sessionGen_.load() != job.session)
             return;
-        // Job Viejo De Verdad: Ni El Actual Ni El Anterior Que La Pool
-        // Dejo Vivo Con clean_jobs=false. Ese No Se Envia Ni Cuenta.
         {
-            std::lock_guard<std::mutex> lk(jobMutex_);
-            if (job_.valid &&
-                !shareJobAceptable(job_.jobId,
-                                   prevJob_.valid ? prevJob_.jobId : "",
-                                   job.jobId))
-                return;
-        }
-        // Ni Duplicados: Mismo Job, Extranonce2 Y Nonce Solo Sale Una Vez.
-        {
-            std::string clave = job.jobId + "/" + std::to_string(extranonce2) +
-                                "/" + std::to_string(nonce);
-            std::lock_guard<std::mutex> lk(sentSharesMutex_);
-            if (!sentShares_.insert(clave).second)
-                return;
-            if (sentShares_.size() > 200000)
-                sentShares_.clear();
+            std::lock_guard<std::mutex> lk(extranonceMutex_);
+            if (extranonceGen != extranonceGen_)
+                return; // Minado Con Un Extranonce Que Ya No Vale
         }
         // Ultima Red: Si La Dificultad Efectiva Subio Despues De Minar Este
         // Share ( Sugerencia Nueva O Suelo Aprendido ), No Se Manda A Morir.
-        if (shareDiff < effectiveSubmitDifficulty())
+        // Un Bloque Si Sale Siempre: Cumple La Red, Que Es Lo Que Cuenta.
+        if (!isBlock && shareDiff < effectiveSubmitDifficultyFor(job))
             return;
         const int en2Size = std::clamp(extranonce2Size_.load(), 0, 16);
         const std::string user = userName();
@@ -1825,14 +2176,104 @@ namespace m8ax
                          uint8_t(ntime >> 8), uint8_t(ntime)};
         uint8_t nn[4] = {uint8_t(nonce >> 24), uint8_t(nonce >> 16),
                          uint8_t(nonce >> 8), uint8_t(nonce)};
-        int id = nextId_++;
+        // Ni Duplicados: Mismo Job, Extranonce2, ntime Y Nonce Solo
+        // Sale Una Vez. Asi Un Bloque Cuenta Una Sola Vez Aunque Lo
+        // Encuentren Dos Hilos A La Vez.
+        std::string clave = job.jobId + "/" + std::to_string(extranonce2) +
+                            "/" + std::to_string(ntime) + "/" +
+                            std::to_string(nonce) + "/" +
+                            std::to_string(extranonceGen);
+        int id = 0;
+        bool sentOk = false;
+        uint64_t sentNow = 0;
+        uint64_t validsNow = 0;
         {
-            std::lock_guard<std::mutex> lk(pendingMutex_);
-            pendingShareIds_.push_back({id, is32bit});
-            if (pendingShareIds_.size() > 1000)
-                pendingShareIds_.erase(pendingShareIds_.begin());
+            // Todo El Envio Con submitMutex_: Si La Sesion Cambia A
+            // Mitad, O Este Share Salio En La Suya O No Sale.
+            std::lock_guard<std::mutex> lkSubmit(submitMutex_);
+            if (sessionGen_.load() != job.session ||
+                authorizedSession_.load() != job.session)
+                return;
+            // Job Viejo De Verdad: Ni El Actual Ni Los Que La Pool
+            // Dejo Vivos Con clean_jobs=false. Ese No Se Envia Ni Cuenta.
+            {
+                std::lock_guard<std::mutex> lk(jobMutex_);
+                bool aceptable = job_.valid && job_.jobId == job.jobId;
+                if (!aceptable)
+                    for (const Job &old : prevJobs_)
+                        if (old.jobId == job.jobId)
+                        {
+                            aceptable = true;
+                            break;
+                        }
+                // Un Bloque Se Manda Aunque El Job Ya No Este En La
+                // Lista: Si El clean_jobs Era Solo Plantilla Nueva
+                // Sobre El Mismo Bloque Anterior, La Pool Todavia Lo
+                // Puede Cobrar. Que Decida Ella, No Yo Tirandolo.
+                if (!aceptable && !isBlock)
+                    return;
+            }
+            {
+                std::lock_guard<std::mutex> lk(sentSharesMutex_);
+                if (!sentShares_.insert(clave).second)
+                    return;
+                if (sentShares_.size() > 200000)
+                    sentShares_.clear();
+            }
+            id = nextId_++;
+            {
+                std::lock_guard<std::mutex> lk(pendingMutex_);
+                pendingShareIds_.push_back(
+                    {id, is32bit, shareDiff, job.session});
+                if (pendingShareIds_.size() > 1000)
+                    pendingShareIds_.erase(pendingShareIds_.begin());
+            }
+            bool sent = sendLine(
+                "{\"id\":" + std::to_string(id) +
+                ",\"method\":\"mining.submit\",\"params\":[\"" +
+                jsonEscape(user) + "\",\"" + jsonEscape(job.jobId) +
+                "\",\"" + bytesToHex(en2, size_t(en2Size)) + "\",\"" +
+                bytesToHex(nt, 4) + "\",\"" + bytesToHex(nn, 4) + "\"]}");
+            if (!sent)
+            {
+                // No Salio: No Cuenta Como Enviado Ni Como Bloque, Y
+                // Fuera El Pendiente Y La Marca De Duplicado.
+                {
+                    std::lock_guard<std::mutex> lk(pendingMutex_);
+                    pendingShareIds_.erase(
+                        std::remove_if(pendingShareIds_.begin(),
+                                       pendingShareIds_.end(),
+                                       [&](const PendingShare &pr)
+                                       { return pr.id == id; }),
+                        pendingShareIds_.end());
+                }
+                {
+                    std::lock_guard<std::mutex> lk(sentSharesMutex_);
+                    sentShares_.erase(clave);
+                }
+            }
+            else
+            {
+                sentOk = true;
+                sentNow = ++stats_.sharesSent;
+                // Bloque De Red Enviado: Suma Una Vez, En RAM Como
+                // Siempre. Al Reiniciar Vuelve A Cero Y No Hay Fiesta
+                // Repetida.
+                if (isBlock)
+                    validsNow = ++stats_.valids;
+            }
         }
-        stats_.sharesSent++;
+        if (!sentOk)
+        {
+            if (isBlock)
+                logDiag("Bloque Valido Encontrado Pero No Se Pudo "
+                        "Enviar A La Pool, Job " +
+                        job.jobId);
+            return;
+        }
+        if (isBlock)
+            logDiag("Bloque Valido Encontrado Y Enviado A La Pool, Job " +
+                    job.jobId + " Validos=" + std::to_string(validsNow));
         {
             static std::atomic<int64_t> lastSubmitConsole{0};
             int64_t now = nowEpoch();
@@ -1841,20 +2282,15 @@ namespace m8ax
                              lastSubmitConsole.compare_exchange_strong(prev, now);
             logDiag("-> mining.submit id=" + std::to_string(id) + " Job " + job.jobId +
                         " Dificultad Share " + std::to_string(shareDiff) +
-                        " Enviados=" + std::to_string(stats_.sharesSent.load()) +
+                        " Enviados=" + std::to_string(sentNow) +
                         (is32bit ? " (candidato 32-bit)" : ""),
-                    toConsole);
+                    toConsole || isBlock);
         }
         double prevBest = stats_.bestDifficulty.load();
         while (shareDiff > prevBest &&
                !stats_.bestDifficulty.compare_exchange_weak(prevBest, shareDiff))
         {
         }
-        sendLine("{\"id\":" + std::to_string(id) +
-                 ",\"method\":\"mining.submit\",\"params\":[\"" + jsonEscape(user) +
-                 "\",\"" + jsonEscape(job.jobId) + "\",\"" +
-                 bytesToHex(en2, size_t(en2Size)) + "\",\"" +
-                 bytesToHex(nt, 4) + "\",\"" + bytesToHex(nn, 4) + "\"]}");
     }
 
 #if defined(__ANDROID__)
@@ -1892,6 +2328,32 @@ namespace m8ax
 #endif
     void StratumMiner::workerLoop(int index)
     {
+        // Una Excepcion En Un Hilo Minero No Me Mata La App: Lo
+        // Apunto, Espero Un Segundo Y Vuelvo A Minar.
+        while (running_)
+        {
+            try
+            {
+                workerLoopInner(index);
+                break;
+            }
+            catch (...)
+            {
+                try
+                {
+                    logDiag("Error Interno En Un Hilo Minero, Reintentando");
+                }
+                catch (...)
+                {
+                }
+                for (int i = 0; i < 10 && running_; i++)
+                    std::this_thread::sleep_for(std::chrono::milliseconds(100));
+            }
+        }
+    }
+
+    void StratumMiner::workerLoopInner(int index)
+    {
 #if defined(__ANDROID__)
         fijaHiloANucleo(index);
         // Prioridad Baja De Fondo, Como Prime95 En El PC: Si La App O
@@ -1903,8 +2365,11 @@ namespace m8ax
         uint64_t seenSeq = 0;
         Job job;
         uint32_t extranonce2 = 0;
+        uint32_t currentNtime = 0;
+        uint64_t extranonceGenLocal = 0;
         MinerJobCore core{};
-        uint64_t threshold = ~0ULL;
+        uint64_t threshold = ~0ULL;     // Para Escanear
+        uint64_t poolThreshold = ~0ULL; // Para Mandar A La Pool
         bool haveWork = false;
 
         auto rebuild = [&]()
@@ -1914,6 +2379,7 @@ namespace m8ax
             {
                 std::lock_guard<std::mutex> lk(extranonceMutex_);
                 en1Hex = extranonce1Hex_;
+                extranonceGenLocal = extranonceGen_;
             }
             const int en2Size = std::clamp(extranonce2Size_.load(), 0, 16);
             auto en1 = hexToBytes(en1Hex);
@@ -1943,10 +2409,18 @@ namespace m8ax
             putLE(0, job.version);
             memcpy(header + 4, job.prevHash, 32);
             memcpy(header + 36, root, 32);
-            putLE(68, job.ntime);
+            putLE(68, currentNtime);
             putLE(72, job.nbits);
             core = prepareHeader(header);
-            threshold = difficultyThreshold(job.difficulty);
+            poolThreshold = difficultyThreshold(job.difficulty);
+            // Escaneo Hasta La Dificultad Menor Entre La De La Pool Y
+            // La De Red: Si La Pool Pidiera Mas Que La Red, Un Bloque
+            // No Se Me Puede Quedar Fuera Del Escaneo.
+            double scanDiff = job.difficulty;
+            long double netDiff = nbitsDifficulty(job.nbits);
+            if (netDiff > 0 && netDiff < (long double)scanDiff)
+                scanDiff = double(netDiff);
+            threshold = difficultyThreshold(scanDiff);
             haveWork = true;
         };
 
@@ -1975,7 +2449,33 @@ namespace m8ax
                 }
                 extranonce2 = extranonce2Counter_.fetch_add(1);
                 nonce = 0;
+                currentNtime = job.ntime;
                 rebuild();
+            }
+            if (!job.valid)
+            {
+                // Sin Job No Mino El Anterior A Escondidas: Espero.
+                std::this_thread::sleep_for(std::chrono::milliseconds(50));
+                continue;
+            }
+            // Job Largo Sin Notify Nuevo: Ruedo El ntime Con El Tiempo
+            // Que Ha Pasado Desde Que Llego, Como Permite Stratum, Con
+            // Tope De Una Hora. Con El ntime Viejo La Pool Acaba
+            // Rechazando Por Tiempo Y Un Bloque Saldria Con Hora Mala.
+            // Solo En Jobs De Mas De Un Minuto, Que En Los Normales
+            // No Toco Nada.
+            {
+                int64_t elapsedSec = (steadyMs() - job.receivedMs) / 1000;
+                if (elapsedSec > 60)
+                {
+                    uint32_t rolled = job.ntime +
+                                      uint32_t(std::min<int64_t>(elapsedSec, 3600));
+                    if (rolled != currentNtime)
+                    {
+                        currentNtime = rolled;
+                        rebuild();
+                    }
+                }
             }
             // 65536 Nonces Antes De Mirar Si Hay Job Nuevo. Cada Hilo Prueba Los
             // Suyos ( Index, Index+Hilos, Index+2*Hilos... ) Y Mi Motor Los
@@ -2011,16 +2511,21 @@ namespace m8ax
                 {
                     int i = candIdx[c];
                     uint64_t top = hashTop64(hashes[c]);
-                    if (top < threshold ||
-                        (top == threshold &&
+                    // Bloque De Verdad: Hash Entero Contra El Target
+                    // Del nbits De Este Job, Sin Flotantes.
+                    bool isBlock = hashMeetsNbits(hashes[c], job.nbits);
+                    if (isBlock || top < poolThreshold ||
+                        (top == poolThreshold &&
                          hashMeetsDifficulty(hashes[c], job.difficulty)))
                     {
                         double diff = double(hashDifficulty(hashes[c]));
                         // Mi Share De 32 Bits, Como En Mi Firmware: Hash[29]==0 Y
                         // Hash[28]==0. Solo Suma Si La Pool Lo Acepta, Como Mi Shares++ De La
                         // Placa.
-                        submitShare(job, extranonce2, job.ntime, nonces[i], diff,
-                                    hashes[c][29] == 0 && hashes[c][28] == 0);
+                        submitShare(job, extranonce2, currentNtime, nonces[i],
+                                    diff,
+                                    hashes[c][29] == 0 && hashes[c][28] == 0,
+                                    isBlock, extranonceGenLocal);
                     }
                 }
                 nonce += uint32_t(kChunk);
@@ -2039,6 +2544,30 @@ namespace m8ax
     }
 
     void StratumMiner::statsLoop()
+    {
+        while (running_)
+        {
+            try
+            {
+                statsLoopInner();
+                break;
+            }
+            catch (...)
+            {
+                try
+                {
+                    logDiag("Error Interno En Las Estadisticas, Reintentando");
+                }
+                catch (...)
+                {
+                }
+                for (int i = 0; i < 10 && running_; i++)
+                    std::this_thread::sleep_for(std::chrono::milliseconds(100));
+            }
+        }
+    }
+
+    void StratumMiner::statsLoopInner()
     {
 #if defined(__ANDROID__)
         setpriority(PRIO_PROCESS, 0, 5); // Red Y Cuentas, Sin Prisa
